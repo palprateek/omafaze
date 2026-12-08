@@ -18,7 +18,7 @@ install=omafaze.install
 _archive="omafaze-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
 noextract=("$_archive")
 source=("$url/releases/download/v${pkgver}-${pkgrel}/$_archive")
-sha256sums=('8fd0fbf97440d60b50a65ab673bc653944e5943c0fb4503532e7ff52b9b5037c')
+sha256sums=('c0b2972ec225d760e2c54690e62d8ec7239e80a4a792a74c72f134ae2348036b')
 
 package() {
     bsdtar --no-same-owner -xf "${srcdir}/$_archive" -C "$pkgdir" usr

@@ -1,7 +1,7 @@
 pkgbase = omafaze-bin
 	pkgdesc = Native Rust face unlock for Omarchy, with password fallback (prebuilt binary)
 	pkgver = 0.1.0
-	pkgrel = 12
+	pkgrel = 13
 	url = https://github.com/palprateek/omafaze
 	install = omafaze.install
 	arch = x86_64
@@ -26,10 +26,10 @@ pkgbase = omafaze-bin
 	conflicts = omafaze
 	conflicts = omaface
 	conflicts = omaface-rust
-	noextract = omafaze-0.1.0-12-x86_64.pkg.tar.zst
+	noextract = omafaze-0.1.0-13-x86_64.pkg.tar.zst
 	options = !strip
 	options = !debug
-	source = https://github.com/palprateek/omafaze/releases/download/v0.1.0-12/omafaze-0.1.0-12-x86_64.pkg.tar.zst
-	sha256sums = 8fd0fbf97440d60b50a65ab673bc653944e5943c0fb4503532e7ff52b9b5037c
+	source = https://github.com/palprateek/omafaze/releases/download/v0.1.0-13/omafaze-0.1.0-13-x86_64.pkg.tar.zst
+	sha256sums = c0b2972ec225d760e2c54690e62d8ec7239e80a4a792a74c72f134ae2348036b
 
 pkgname = omafaze-bin
