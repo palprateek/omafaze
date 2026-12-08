@@ -13,7 +13,8 @@ use super::{
 };
 use crate::public_cli::{
     CONFIG, appearances, autologin, captured, config_get, engine, id_name, locked_out,
-    login_supported, native_engine, on, prefix, service_active, text, tsv,
+    login_supported, native_engine, on, prefix, sddm_in_use, sddm_set_up, service_active, text,
+    tsv,
 };
 
 #[derive(Default)]
@@ -353,6 +354,12 @@ fn pam_health(report: &mut Report, config: &str) {
     );
     if login_supported() {
         report.ok("PAM: login (sddm)");
+    } else if !sddm_in_use() {
+        if sddm_set_up() {
+            report.warn(
+                "login screen: SDDM is no longer the login manager (Omarchy 4.6 uses greetd); Omafaze does not support that login screen yet",
+            );
+        }
     } else if on(config, "login") && Path::new("/usr/share/sddm/themes/omafaze/Main.qml").is_file()
     {
         report.bad("PAM: sddm line missing");

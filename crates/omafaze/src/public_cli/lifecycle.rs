@@ -9,7 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use super::{captured, config_get, engine, mutate, native_engine, prefix, tsv, updates};
+use super::{
+    captured, config_get, engine, mutate, native_engine, prefix, sddm_in_use, tsv, updates,
+};
 
 pub(super) fn run(command: &str, args: &[OsString]) -> ExitCode {
     let keep = match args {
@@ -91,7 +93,7 @@ fn setup(dry_run: bool) -> Result<u8, String> {
     {
         return Err("this is for Omarchy 4 (omarchy and omarchy-shell not found)".into());
     }
-    let login = root::sddm_in_use() && root::acceptable_login().is_ok();
+    let login = sddm_in_use() && root::acceptable_login().is_ok();
     root::preflight_pam(login)?;
     if !login {
         println!("  note: SDDM login is not supported by the current layout");

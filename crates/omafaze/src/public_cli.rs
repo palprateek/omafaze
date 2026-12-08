@@ -245,9 +245,19 @@ fn toggle_default_on(config: &str, name: &str) -> bool {
     config_get(config, name, "on") != "off"
 }
 
-fn login_supported() -> bool {
+fn sddm_in_use() -> bool {
+    fs::canonicalize("/etc/systemd/system/display-manager.service")
+        .is_ok_and(|p| p.file_name().is_some_and(|name| name == "sddm.service"))
+}
+
+fn sddm_set_up() -> bool {
     Path::new("/usr/share/sddm/themes/omafaze/Main.qml").is_file()
         && fs::read_to_string("/etc/pam.d/sddm").is_ok_and(|pam| pam.contains("omafaze-pam"))
+}
+
+fn login_supported() -> bool {
+    // Omarchy 4.6 moves to greetd: an SDDM setup then stays behind, unused.
+    sddm_in_use() && sddm_set_up()
 }
 
 fn sddm_drop_ins() -> Vec<PathBuf> {

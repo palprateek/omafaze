@@ -46,7 +46,7 @@ fn apply(command: &str, args: &[OsString]) -> Result<u8, String> {
                 return Ok(code);
             }
             let config = fs::read_to_string(CONFIG).unwrap_or_default();
-            if on(&config, "login") && !Path::new(LOGIN_DROP_IN).is_file() {
+            if login_supported() && on(&config, "login") && !Path::new(LOGIN_DROP_IN).is_file() {
                 select_theme()?;
             }
         }

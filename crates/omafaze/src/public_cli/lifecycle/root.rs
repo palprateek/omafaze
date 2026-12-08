@@ -12,7 +12,7 @@ use rustix::process::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 
 use super::mutate::{LOGIN_DROP_IN, replace_key, theme_configuration};
-use crate::public_cli::{CONFIG, engine, native_engine, on, prefix, status_user};
+use crate::public_cli::{CONFIG, engine, native_engine, on, prefix, sddm_in_use, status_user};
 
 const STATE: &str = "/var/lib/omafaze";
 const LEDGER: &str = "/var/lib/omafaze/rust-install";
@@ -341,11 +341,6 @@ fn draft(lane: Lane) -> Result<(Option<Snapshot>, Snapshot), String> {
     };
     let after = populated(lane, source.text()?, &lane.rendered()?)?;
     Ok((before, source.with_text(after)))
-}
-
-pub(super) fn sddm_in_use() -> bool {
-    fs::canonicalize("/etc/systemd/system/display-manager.service")
-        .is_ok_and(|p| p.file_name().is_some_and(|name| name == "sddm.service"))
 }
 
 pub(super) fn acceptable_login() -> Result<(), String> {
