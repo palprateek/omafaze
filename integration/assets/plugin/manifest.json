@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.palprateek.omafaze",
   "name": "Omafaze",
-  "version": "1.2.3",
+  "version": "0.1.0-12",
   "author": "Prateek, based on omaFace by L0adn9",
   "description": "Face authentication for Omarchy's lock screen, login, sudo, and system prompts, with attention checks and password fallback.",
   "kinds": [

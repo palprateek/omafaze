@@ -23,7 +23,7 @@ It looks and moves like the rest of Omarchy: the lock screen and polkit dialog a
 
 ## What you need
 
-- **Omarchy 4 on x86_64 Arch Linux.** Includes verified patch profiles for both **Omarchy 4.0 and 4.5** Quickshell layouts. SDDM integration adds login-screen unlock (optional if you use another greeter).
+- **Omarchy 4 on x86_64 Arch Linux.** Includes verified patch profiles for the **Omarchy 4.0, 4.5, and 4.6** Quickshell layouts. SDDM integration adds login-screen unlock while SDDM is the login manager; Omarchy 4.6's greetd login screen is not supported yet.
 - **A camera.** Omafaze automatically prefers a supported infrared (Windows Hello) camera and falls back to a regular RGB webcam with liveness checks (see [Laptops without an IR camera](#laptops-without-an-ir-camera)).
 - **`onnxruntime-cpu` (ONNX Runtime shared library) and 7 pinned models.** OpenCV and Python are **not** runtime dependencies. A TPM 2.0 device is optional for sealing enrolled template keys via `systemd-creds`.
 
@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-11` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-12` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-11
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-12
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-11-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-11-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-11-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-11-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-11-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-11-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -77,7 +77,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-11-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
