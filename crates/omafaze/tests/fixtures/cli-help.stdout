@@ -15,5 +15,6 @@ Usage: omafaze <command>
                              timeout_{sudo,polkit,lock,login,choose}
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation
-  sync                       rebuild the shell plugin after an Omarchy update
+  update [--check]           refresh the shell plugin and check for a newer release
+  sync                       same as update (kept for older scripts)
   uninstall [--keep-data]    remove Omafaze and restore the original setup

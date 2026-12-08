@@ -35,7 +35,8 @@ Usage: omafaze <command>
                              timeout_{sudo,polkit,lock,login,choose}
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation
-  sync                       rebuild the shell plugin after an Omarchy update
+  update [--check]           refresh the shell plugin and check for a newer release
+  sync                       same as update (kept for older scripts)
   uninstall [--keep-data]    remove Omafaze and restore the original setup";
 
 pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
@@ -89,6 +90,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         },
         "add" | "enroll" | "rename" | "remove" => return Some(mutate::run(&command, args)),
         "doctor" => updates::doctor(&first),
+        "update" => updates::update(&args[1..]),
         "sync" => updates::sync(),
         "setup" | "_setup-root" | "uninstall" | "_teardown" => {
             return Some(lifecycle::run(&command, &args[1..]));
@@ -139,7 +141,7 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
             matches!(value.len(), 2 | 3) && digits(value),
             "must be 30-300",
         ),
-        "attention" | "confirm" | "rgb_fallback" | "head_turns" => {
+        "attention" | "confirm" | "rgb_fallback" | "head_turns" | "update_check" => {
             (matches!(value, "on" | "off"), "must be on or off")
         }
         "device" => (
@@ -458,6 +460,7 @@ struct Status<'a> {
     camera_kind: &'a str,
     rgb_fallback: bool,
     head_turns: bool,
+    update_check: bool,
     login_supported: bool,
     autologin: bool,
     locked_out: bool,
@@ -520,6 +523,7 @@ fn status(json: bool) -> CliResult {
             camera_kind: kind,
             rgb_fallback: toggle_default_on(&config, "rgb_fallback"),
             head_turns: config_get(&config, "head_turns", "off") == "on",
+            update_check: toggle_default_on(&config, "update_check"),
             login_supported,
             autologin,
             locked_out,
@@ -679,6 +683,7 @@ mod tests {
             ("threshold", "0.60"),
             ("device", "/dev/v4l/by-id/a:1"),
             ("timeout_choose", "120"),
+            ("update_check", "off"),
         ] {
             assert!(validate_setting(key, value).is_ok(), "{key} {value}");
         }
@@ -686,6 +691,7 @@ mod tests {
             ("threshold", "0.22"),
             ("device", "/dev/video1/other"),
             ("timeout_choose", "05"),
+            ("update_check", "yes"),
         ] {
             assert!(validate_setting(key, value).is_err(), "{key} {value}");
         }

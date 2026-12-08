@@ -7,6 +7,7 @@ pub(super) use diagnostics::doctor;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,11 +18,12 @@ use std::time::{Duration, Instant};
 use rustix::fs::{CWD, FlockOperation, RenameFlags, flock, renameat_with};
 use serde_json::Value;
 
-use super::{CONFIG, CliResult, captured, on, prefix, text};
+use super::{CONFIG, CliResult, captured, config_get, on, prefix, text};
 
 const PLUGIN_ID: &str = "io.github.palprateek.omafaze";
 const STOCK_LOCK: &str = "omarchy.lock";
 const STOCK_POLKIT: &str = "omarchy.polkit";
+const RELEASES_URL: &str = "https://github.com/palprateek/omafaze/releases/latest";
 const WAIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -192,7 +194,300 @@ pub(super) fn sync() -> CliResult {
     if rustix::process::geteuid().is_root() {
         return Err("run sync as your user, not root".into());
     }
-    sync_at(&Layout::current()?)
+    let layout = Layout::current()?;
+    let result = sync_at(&layout)?;
+    if result {
+        ensure_update_timer(false);
+    }
+    Ok(result)
+}
+
+pub(super) fn update(args: &[OsString]) -> CliResult {
+    if rustix::process::geteuid().is_root() {
+        return Err("run update as your user, not root".into());
+    }
+    let mut check_only = false;
+    let mut notify = false;
+    for arg in args {
+        match arg.to_str() {
+            Some("--check") if !check_only => check_only = true,
+            Some("--notify") if !notify => notify = true,
+            _ => return Err("usage: omafaze update [--check] [--notify]".into()),
+        }
+    }
+    let layout = Layout::current()?;
+    if !check_only {
+        if !sync_at(&layout)? {
+            return Ok(false);
+        }
+        ensure_update_timer(false);
+    }
+    if notify {
+        // The timer runs unattended: stay quiet when the feature is off, when
+        // the plugin was never installed, or when the network is down.
+        if update_check_enabled() && layout.installed.join("manifest.json").is_file() {
+            let status = update_status(&layout, true)?;
+            if status.available() {
+                notify_update(&status);
+            }
+        }
+        return Ok(true);
+    }
+    let status = update_status(&layout, !check_only)?;
+    if status.available() {
+        println!("{}", status.message());
+        if check_only {
+            return Ok(false);
+        }
+    } else if status.latest.is_none() {
+        println!(
+            "Omafaze {} is current; the release check could not reach GitHub.",
+            status.current
+        );
+    } else {
+        println!("Omafaze {} is up to date.", status.current);
+    }
+    Ok(true)
+}
+
+/// Keep the daily release check enabled for an installed plugin. Missing
+/// units (a development install) or an unavailable user manager are not
+/// errors: `omafaze update --check --notify` remains runnable by hand.
+pub(super) fn ensure_update_timer(quiet: bool) {
+    let unit = prefix().join("lib/systemd/user/omafaze-update-check.timer");
+    if !unit.is_file() {
+        return;
+    }
+    if quietly(
+        "systemctl",
+        &[
+            "--user",
+            "is-enabled",
+            "--quiet",
+            "omafaze-update-check.timer",
+        ],
+    ) {
+        return;
+    }
+    quietly("systemctl", &["--user", "daemon-reload"]);
+    if !quietly(
+        "systemctl",
+        &["--user", "enable", "--now", "omafaze-update-check.timer"],
+    ) && !quiet
+    {
+        eprintln!("omafaze: could not enable the update notification timer");
+    }
+}
+
+pub(super) fn disable_update_timer() {
+    quietly(
+        "systemctl",
+        &["--user", "disable", "--now", "omafaze-update-check.timer"],
+    );
+}
+
+struct UpdateStatus {
+    current: String,
+    plugin: String,
+    latest: Option<String>,
+}
+
+impl UpdateStatus {
+    fn release_available(&self) -> bool {
+        self.latest
+            .as_deref()
+            .is_some_and(|latest| newer_version(latest, &self.current))
+    }
+
+    fn plugin_stale(&self) -> bool {
+        self.plugin != self.current
+    }
+
+    fn available(&self) -> bool {
+        self.release_available() || self.plugin_stale()
+    }
+
+    fn message(&self) -> String {
+        if self.release_available() {
+            format!(
+                "Omafaze {} is available (you have {}).\n  \
+                 Update the package with your AUR helper, then run: omafaze update",
+                self.latest.as_deref().unwrap_or_default(),
+                self.current
+            )
+        } else {
+            format!(
+                "The shell plugin is {}, but Omafaze {} is installed.\n  \
+                 Refresh it with: omafaze update",
+                self.plugin, self.current
+            )
+        }
+    }
+
+    fn notification(&self) -> (String, String) {
+        if self.release_available() {
+            (
+                format!(
+                    "Omafaze {} is available",
+                    self.latest.as_deref().unwrap_or_default()
+                ),
+                format!(
+                    "You have {}. Update the package with your AUR helper, \
+                     then run: omafaze update",
+                    self.current
+                ),
+            )
+        } else {
+            (
+                "Omafaze plugin needs a refresh".into(),
+                format!(
+                    "The shell plugin is {}; {} is installed. Run: omafaze update",
+                    self.plugin, self.current
+                ),
+            )
+        }
+    }
+
+    fn notification_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.current,
+            self.plugin,
+            self.latest.as_deref().unwrap_or("")
+        )
+    }
+}
+
+fn update_status(layout: &Layout, tolerate_network: bool) -> Result<UpdateStatus, String> {
+    let current = package_version()?;
+    let plugin = plugin_version(layout)?;
+    let latest = match latest_release() {
+        Ok(latest) => Some(latest),
+        Err(error) if tolerate_network => {
+            eprintln!("omafaze: {error}");
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(UpdateStatus {
+        current,
+        plugin,
+        latest,
+    })
+}
+
+fn package_version() -> Result<String, String> {
+    manifest_version(&prefix().join("share/omafaze/plugin/manifest.json"))
+        .ok_or_else(|| "cannot read the installed Omafaze version".into())
+}
+
+fn plugin_version(layout: &Layout) -> Result<String, String> {
+    manifest_version(&layout.installed.join("manifest.json"))
+        .ok_or_else(|| "the shell plugin is not installed: omafaze setup".into())
+}
+
+fn manifest_version(path: &Path) -> Option<String> {
+    let value: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    value.get("version")?.as_str().map(str::to_owned)
+}
+
+fn latest_release() -> Result<String, String> {
+    let url = captured(
+        Path::new("timeout"),
+        &[
+            "12",
+            "curl",
+            "--fail",
+            "--silent",
+            "--location",
+            "--max-time",
+            "8",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{url_effective}",
+            RELEASES_URL,
+        ],
+    )
+    .ok_or("could not check the latest release (no network?)")?;
+    release_tag(&url).ok_or_else(|| "could not read the latest release tag".into())
+}
+
+fn release_tag(url: &str) -> Option<String> {
+    let tag = url.trim_end_matches('/').rsplit('/').next()?;
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    version_key(tag).is_some().then(|| tag.to_owned())
+}
+
+fn version_key(raw: &str) -> Option<(u64, u64, u64, u64)> {
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    let (base, release) = raw.split_once('-').unwrap_or((raw, "0"));
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let release = release.split('.').next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch, release))
+}
+
+fn newer_version(latest: &str, current: &str) -> bool {
+    match (version_key(latest), version_key(current)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => latest != current,
+    }
+}
+
+fn update_check_enabled() -> bool {
+    config_get(
+        &fs::read_to_string(CONFIG).unwrap_or_default(),
+        "update_check",
+        "on",
+    ) != "off"
+}
+
+fn notify_update(status: &UpdateStatus) {
+    let Some(cache) = update_cache() else {
+        return;
+    };
+    let key = status.notification_key();
+    if fs::read_to_string(&cache).is_ok_and(|old| old.trim() == key) {
+        return;
+    }
+    let (title, body) = status.notification();
+    if quietly(
+        "notify-send",
+        &[
+            "-a",
+            "Omafaze",
+            "-i",
+            "omafaze",
+            "-h",
+            "string:x-canonical-private-synchronous:omafaze-update",
+            title.as_str(),
+            body.as_str(),
+        ],
+    ) {
+        if let Some(parent) = cache.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&cache, key);
+    }
+}
+
+fn update_cache() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })
+        .map(|base| base.join("omafaze/update-notified"))
 }
 
 pub(super) fn install() -> CliResult {
@@ -542,6 +837,57 @@ fn prune_backups(root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_order_compares_package_releases() {
+        assert!(newer_version("0.1.0-13", "0.1.0-12"));
+        assert!(newer_version("v0.2.0-1", "0.1.9-28"));
+        assert!(newer_version("1.0.0", "0.99.99"));
+        assert!(!newer_version("0.1.0-12", "0.1.0-12"));
+        assert!(!newer_version("0.1.0-11", "0.1.0-12"));
+        assert!(!newer_version("0.1.0-12", "0.1.0-13"));
+        assert_eq!(version_key("v0.1.0-12"), Some((0, 1, 0, 12)));
+        assert_eq!(version_key("0.1.0"), Some((0, 1, 0, 0)));
+        assert_eq!(version_key("not-a-version"), None);
+    }
+
+    #[test]
+    fn release_urls_yield_a_version_tag() {
+        assert_eq!(
+            release_tag("https://github.com/palprateek/omafaze/releases/tag/v0.1.0-13"),
+            Some("0.1.0-13".into())
+        );
+        assert_eq!(
+            release_tag("https://github.com/palprateek/omafaze/releases/latest/"),
+            None
+        );
+        assert_eq!(release_tag(""), None);
+        assert_eq!(release_tag("v"), None);
+    }
+
+    #[test]
+    fn update_status_only_reports_work_to_do() {
+        let current = UpdateStatus {
+            current: "0.1.0-13".into(),
+            plugin: "0.1.0-13".into(),
+            latest: Some("0.1.0-13".into()),
+        };
+        assert!(!current.available());
+        let stale = UpdateStatus {
+            current: "0.1.0-13".into(),
+            plugin: "0.1.0-12".into(),
+            latest: Some("0.1.0-13".into()),
+        };
+        assert!(stale.available());
+        assert!(stale.message().contains("omafaze update"));
+        let newer = UpdateStatus {
+            current: "0.1.0-12".into(),
+            plugin: "0.1.0-12".into(),
+            latest: Some("0.1.0-13".into()),
+        };
+        assert!(newer.available());
+        assert!(newer.message().contains("0.1.0-13"));
+    }
 
     #[test]
     fn liveness_requires_the_current_plugin_and_registered_polkit() {

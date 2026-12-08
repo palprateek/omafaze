@@ -12,7 +12,7 @@ MSG
 
 post_upgrade() {
   if grep -qE 'pam_omafaze\.so|omafaze-pam' /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/sddm 2>/dev/null; then
-    echo "==> Omafaze updated. Refresh the desktop plugin as your user: omafaze sync"
+    echo "==> Omafaze updated. Refresh the desktop plugin as your user: omafaze update"
   fi
 }
 

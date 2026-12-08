@@ -84,6 +84,8 @@ render() {
 render 0644 "$system/omafaze@.service" "$usr/lib/systemd/system/omafaze@.service"
 render 0644 "$system/omafaze-scan@.service" "$usr/lib/systemd/system/omafaze-scan@.service"
 render 0755 "$system/post-update" "$share/hooks/post-update"
+render 0644 "$system/omafaze-update-check.service" "$usr/lib/systemd/user/omafaze-update-check.service"
+render 0644 "$system/omafaze-update-check.timer" "$usr/lib/systemd/user/omafaze-update-check.timer"
 
 licenses=$usr/share/licenses/omafaze
 install -Dm0644 "$repo/LICENSE" "$repo/NOTICE" -t "$licenses"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily check for Omafaze updates
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=1d
+RandomizedDelaySec=5min
+Unit=omafaze-update-check.service
+
+[Install]
+WantedBy=timers.target

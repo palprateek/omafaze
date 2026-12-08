@@ -1,0 +1,7 @@
+[Unit]
+Description=Check for Omafaze updates
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/bin/omafaze update --check --notify
+Nice=10

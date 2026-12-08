@@ -71,6 +71,9 @@ desktop-file-validate "$usr/share/applications/omafaze.desktop"
 
 systemd-analyze verify --root="$root" --man=no --generators=no --recursive-errors=no \
     omafaze.socket omafaze@.service omafaze-scan.socket omafaze-scan@.service
+systemd-analyze verify --man=no --generators=no --recursive-errors=no \
+    "$usr/lib/systemd/user/omafaze-update-check.service" \
+    "$usr/lib/systemd/user/omafaze-update-check.timer"
 systemd-sysusers --root="$root" --dry-run omafaze.conf
 systemd-tmpfiles --root="$root" --dry-run --create omafaze.conf
 grep -Fxq 'SocketMode=0600' "$units/omafaze-scan.socket"
@@ -81,4 +84,7 @@ grep -Fxq 'RuntimeMaxSec=150' "$units/omafaze-scan@.service"
     die 'scanner must not have a cumulative CPU limit that can cut enrollment short'
 grep -Fxq 'CPUQuota=400%' "$units/omafaze-scan@.service"
 grep -Fxq 'ReadWritePaths=/run/omafaze /var/lib/omafaze' "$units/omafaze@.service"
+grep -Fxq 'ExecStart=/usr/bin/omafaze update --check --notify' \
+    "$usr/lib/systemd/user/omafaze-update-check.service"
+grep -Fxq 'OnUnitActiveSec=1d' "$usr/lib/systemd/user/omafaze-update-check.timer"
 echo 'Static stage verification passed'

@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-12` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-13` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-12
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-13
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -77,7 +77,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-12-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
@@ -226,9 +226,10 @@ flowchart LR
 | `omafaze test` | Live camera test with similarity scores, eye/gaze state, and liveness diagnostics |
 | `omafaze rename <N> <name>` / `remove <N\|all>` | Manage enrolled appearances |
 | `omafaze enable\|disable <place\|all>` | Toggle `lock`, `login`, `sudo`, or `polkit` |
-| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `rgb_fallback`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
+| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `rgb_fallback`, `update_check`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
 | `omafaze cameras` / `emitter` | List V4L2 cameras or verify whether the IR illuminator pulses |
-| `omafaze doctor` / `sync` | Run diagnostics or rebuild the shell plugin after Omarchy updates |
+| `omafaze doctor` | Run diagnostics |
+| `omafaze update [--check]` | Refresh the shell plugin after a package upgrade and report newer releases (`sync` still works) |
 | `omafaze uninstall [--keep-data]` | Restore stock PAM/SDDM/Omarchy setup (optionally retaining your Rust gallery) |
 
 ---
@@ -254,6 +255,8 @@ flowchart LR
 
 ## Updates & removal
 
+- **Omafaze updates:** Update the package with your AUR helper, then run `omafaze update`. It rebuilds the shell plugin against the installed Omarchy sources and reports whether a newer release exists. `omafaze update --check` only checks and exits `1` when an update is available.
+- **Update notifications:** After `omafaze setup`, a user timer checks the public release page shortly after login and once a day, and shows a desktop notification when a newer Omafaze is available. Each release is announced once. Turn the check off with `omafaze set update_check off` or the settings window.
 - **Omarchy updates:** A post-update hook (`~/.config/omarchy/hooks/post-update.d/omafaze`) runs `omafaze doctor --after-update` and rebuilds the plugin against new Omarchy QML files. If the plugin ever fails to load, Omafaze automatically restores Omarchy's stock lock screen and polkit dialog so you are never locked out.
 - **Remove a marketplace-only checkout:** If you only added the repository via `omarchy plugin add`, use `omarchy plugin remove io.github.palprateek.omafaze`.
 - **Uninstall cleanly:**

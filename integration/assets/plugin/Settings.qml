@@ -514,6 +514,34 @@ Item {
 
           Column {
             width: parent.width
+            spacing: Style.space(12)
+
+            PanelSectionHeader {
+              width: parent.width
+              text: "UPDATES"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            SettingRow {
+              width: parent.width
+              title: "Update notifications"
+              detail: "Check the release page after login and once a day; notify when a newer Omafaze is available"
+              checked: root.status.updateCheck !== false
+              busy: actionProc.running
+              interactive: root.status.installed === true && !actionProc.running
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onToggled: root.run(["set", "update_check", checked ? "off" : "on"],
+                "Update notifications " + (checked ? "off" : "on"))
+            }
+          }
+
+          PanelSeparator { foreground: root.foreground }
+
+          Column {
+            width: parent.width
             spacing: Style.space(10)
 
             PanelSectionHeader {

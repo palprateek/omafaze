@@ -196,6 +196,7 @@ fn setup(dry_run: bool) -> Result<u8, String> {
     if let Err(e) = install_hook() {
         eprintln!("omafaze: could not install the user update hook: {e}");
     }
+    updates::ensure_update_timer(false);
     println!("Next: omafaze enroll (legacy appearances are not imported)");
     println!("Your password keeps working. Undo with: omafaze uninstall");
     Ok(0)
@@ -223,6 +224,7 @@ fn uninstall(args: &[OsString]) -> Result<u8, String> {
         ));
     }
     updates::archive()?;
+    updates::disable_update_timer();
     let hook = hook_path()?;
     if hook.is_file() {
         // Remove only our copy, not a user replacement bearing the same name.
