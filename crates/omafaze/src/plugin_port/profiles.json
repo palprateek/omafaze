@@ -1,6 +1,6 @@
 [
   [
-    "4.5",
+    "4.5/4.6",
     [
       [
         "lock/Service.qml",
@@ -59,8 +59,14 @@
             "  Polkit {\n    id: polkitDialog\n  }\n\n  // Settings exist only while open (omarchy-shell omafaze settings).\n  Loader {\n    id: faceSettings\n    active: false\n    source: \"Settings.qml\"\n    onLoaded: item.closed.connect(function() { faceSettings.active = false })\n  }\n\n  ShellIpc {\n    target: \"omafaze\"\n\n    function status(): string {\n      return JSON.stringify({\n        plugin: \"io.github.palprateek.omafaze\",\n        lock: true,\n        polkitRegistered: polkitDialog.agentRegistered,\n        face: root.faceConfigured,\n        faceState: root.faceState\n      })\n    }\n\n    function refresh(): string {\n      root.refreshFaceStatus()\n      polkitDialog.refreshFace()\n      return \"ok\"\n    }\n\n    function settings(): string {\n      if (!faceSettings.active) {\n        faceSettings.active = true\n        return \"open\"\n      }\n      // Through dismiss(), so a running enrollment releases the camera first.\n      if (faceSettings.item) faceSettings.item.dismiss()\n      else faceSettings.active = false\n      return \"closed\"\n    }\n  }\n\n  ShellIpc {\n    target: \"lock\"\n"
           ],
           [
-            "      if (result === PamResult.Success) root.finishUnlock()\n      else root.handlePasswordFailure()\n",
-            "      if (result === PamResult.Success) {\n        if (!faceResetProc.running) faceResetProc.running = true\n        root.finishUnlock()\n      } else root.handlePasswordFailure()\n"
+            [
+              "      if (result === PamResult.Success) root.finishUnlock()\n      else root.handlePasswordFailure()\n",
+              "      if (result === PamResult.Success) {\n        if (!faceResetProc.running) faceResetProc.running = true\n        root.finishUnlock()\n      } else root.handlePasswordFailure()\n"
+            ],
+            [
+              "        root.authenticatingPassword = false\n        root.pendingPassword = \"\"\n        root.finishUnlock()\n",
+              "        root.authenticatingPassword = false\n        root.pendingPassword = \"\"\n        if (!faceResetProc.running) faceResetProc.running = true\n        root.finishUnlock()\n"
+            ]
           ]
         ]
       ],
@@ -101,15 +107,47 @@
           ],
           [
             "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n  }\n",
-            "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n    facePamConfigured = String(raw || \"\").indexOf(\"omafaze-pam\") !== -1\n  }\n\n  function refreshFace() {\n    if (!faceReadyProc.running) faceReadyProc.running = true\n  }\n\n  function loadFaceStatus(raw) {\n    try {\n      var status = JSON.parse(String(raw || \"{}\"))\n      if (status.service !== \"polkit\" || status.at * 1000 < flowStartedAt - 2000) return\n      var state = String(status.state || \"\")\n      // The webcam's head-turn prompts are still a scan, with a live hint.\n      faceLive = state.indexOf(\"turn-\") === 0 ? state : \"\"\n      if (faceLive !== \"\") state = \"scanning\"\n      faceState = state === \"choose\" || state === \"scanning\" || state === \"success\" || state === \"failure\" ? state : \"idle\"\n    } catch (e) {}\n  }\n\n  // Ask first: the camera waits until the person picks Omafaze (Enter or a\n  // click). Typing picks the password instead, and what was typed is kept\n  // for the password field polkit asks for next.\n  function chooseFace(choice) {\n    if (faceChooseProc.running) return\n    faceState = choice === \"face\" ? \"scanning\" : \"idle\"\n    faceChooseProc.command = [\"@PREFIX@/bin/omafaze\", \"choose\", choice]\n    faceChooseProc.running = true\n  }\n\n  function takeTyping(event) {\n    if (event.key === Qt.Key_Backspace) {\n      pendingPassword = pendingPassword.slice(0, -1)\n      return true\n    }\n    var text = String(event.text || \"\")\n    if (text.length === 0 || text.charCodeAt(0) < 32) return false\n    pendingPassword += text\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n    return true\n  }\n"
+            "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n    facePamConfigured = String(raw || \"\").indexOf(\"omafaze-pam\") !== -1\n  }\n\n  function refreshFace() {\n    if (!faceReadyProc.running) faceReadyProc.running = true\n  }\n\n  function loadFaceStatus(raw) {\n    try {\n      var status = JSON.parse(String(raw || \"{}\"))\n      if (status.service !== \"polkit\" || status.at * 1000 < flowStartedAt - 2000) return\n      var state = String(status.state || \"\")\n      // Attention and head-turn hints are part of the scan.\n      faceLive = (state === \"attention\" || state.indexOf(\"turn-\") === 0) ? state : \"\"\n      if (faceLive !== \"\") state = \"scanning\"\n      faceState = state === \"choose\" || state === \"scanning\" || state === \"success\" || state === \"failure\" ? state : \"idle\"\n    } catch (e) {}\n  }\n\n  // Ask first: the camera waits until the person picks Omafaze (Enter or a\n  // click). Typing picks the password instead, and what was typed is kept\n  // for the password field polkit asks for next.\n  function chooseFace(choice) {\n    if (faceChooseProc.running) return\n    faceState = choice === \"face\" ? \"scanning\" : \"idle\"\n    faceChooseProc.command = [\"@PREFIX@/bin/omafaze\", \"choose\", choice]\n    faceChooseProc.running = true\n  }\n\n  function takeTyping(event) {\n    if (event.key === Qt.Key_Backspace) {\n      pendingPassword = pendingPassword.slice(0, -1)\n      return true\n    }\n    var text = String(event.text || \"\")\n    if (text.length === 0 || text.charCodeAt(0) < 32) return false\n    pendingPassword += text\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n    return true\n  }\n"
           ],
           [
-            "  function beginFlow() {\n    closeTimer.stop()\n    closing = false\n",
-            "  function beginFlow() {\n    closeTimer.stop()\n    closeTimer.interval = 300\n    closing = false\n    flowStartedAt = Date.now()\n    faceState = \"idle\"\n    pendingPassword = \"\"\n    refreshFace()\n"
+            [
+              "  function beginFlow() {\n    closeTimer.stop()\n    closing = false\n",
+              "  function beginFlow() {\n    closeTimer.stop()\n    closeTimer.interval = 300\n    closing = false\n    flowStartedAt = Date.now()\n    faceState = \"idle\"\n    faceLive = \"\"\n    pendingPassword = \"\"\n    refreshFace()\n"
+            ],
+            [
+              "    // A new request starts fresh even if the previous flow is still tearing down.\n    dismissed = false\n",
+              "    // A new request starts fresh even if the previous flow is still tearing down.\n    dismissed = false\n    faceCloseTimer.stop()\n    faceClosing = false\n    flowStartedAt = Date.now()\n    faceState = \"idle\"\n    faceLive = \"\"\n    pendingPassword = \"\"\n    refreshFace()\n"
+            ]
           ],
           [
-            "    function onAuthenticationSucceeded() {\n      root.closing = true\n      closeTimer.restart()\n",
-            "    function onAuthenticationSucceeded() {\n      root.closing = true\n      // Let the check mark draw when the face is what got you in.\n      closeTimer.interval = root.faceState === \"success\" ? 520 : 300\n      closeTimer.restart()\n"
+            [
+              "    function onAuthenticationSucceeded() {\n      root.closing = true\n      closeTimer.restart()\n",
+              "    function onAuthenticationSucceeded() {\n      root.closing = true\n      // Let the check mark draw when the face is what got you in.\n      closeTimer.interval = root.faceState === \"success\" ? 520 : 300\n      closeTimer.restart()\n"
+            ],
+            [
+              "    function onAuthenticationSucceeded() {\n      root.dismissPolkit()\n    }\n",
+              "    function onAuthenticationSucceeded() {\n      // Let the check mark draw when the face is what got you in.\n      if (root.faceState === \"success\") {\n        root.faceClosing = true\n        faceCloseTimer.restart()\n      } else root.dismissPolkit()\n    }\n"
+            ]
+          ],
+          [
+            [
+              "  property bool closing: false\n",
+              "  property bool closing: false\n"
+            ],
+            [
+              "  function dismissPolkit() {\n    dismissed = true\n",
+              "  property bool faceClosing: false\n\n  Timer {\n    id: faceCloseTimer\n    interval: 520\n    repeat: false\n    onTriggered: {\n      root.faceClosing = false\n      root.dismissPolkit()\n    }\n  }\n\n  function dismissPolkit() {\n    dismissed = true\n    faceState = \"idle\"\n    faceLive = \"\"\n    pendingPassword = \"\"\n"
+            ]
+          ],
+          [
+            [
+              "  readonly property bool dialogVisible: polkitAgent.isActive || closing\n",
+              "  readonly property bool dialogVisible: polkitAgent.isActive || closing\n"
+            ],
+            [
+              "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\"\n",
+              "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\" || faceClosing\n"
+            ]
           ],
           [
             "  Process {\n    id: laptopClosedProc\n",
@@ -128,20 +166,48 @@
             "    if (responseRequired) submitted = false\n    // Keys typed while Omafaze was on offer belong to the password.\n    if (responseRequired && pendingPassword.length) {\n      passwordInput.text = pendingPassword\n      pendingPassword = \"\"\n      passwordInput.cursorPosition = passwordInput.text.length\n    }\n  }\n"
           ],
           [
-            "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    passwordInput.text = \"\"\n",
-            "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    passwordInput.text = \"\"\n    pendingPassword = \"\"\n    // Polkit's helper only learns of the cancel after PAM returns; tell the\n    // engine now so the wait (or the camera) ends at once.\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n"
+            [
+              "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    passwordInput.text = \"\"\n",
+              "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    passwordInput.text = \"\"\n    pendingPassword = \"\"\n    // Polkit's helper only learns of the cancel after PAM returns; tell the\n    // engine now so the wait (or the camera) ends at once.\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n"
+            ],
+            [
+              "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    var hadDrive = driveDevice !== \"\"\n",
+              "  function cancelRequest() {\n    var flow = polkitAgent.flow\n    var hadDrive = driveDevice !== \"\"\n    if (!hadDrive && (faceState === \"choose\" || faceState === \"scanning\")) chooseFace(\"password\")\n    pendingPassword = \"\"\n"
+            ]
           ],
           [
             "          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {\n            if (root.responseRequired) root.submitResponse()\n            event.accepted = true\n          }\n",
             "          } else if (root.faceState === \"choose\" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {\n            root.chooseFace(\"face\")\n            event.accepted = true\n          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {\n            if (root.responseRequired) root.submitResponse()\n            event.accepted = true\n          } else if (root.fingerprintMode && root.faceConfigured && !root.responseRequired && root.takeTyping(event)) {\n            event.accepted = true\n          }\n"
           ],
           [
-            "    Rectangle {\n      width: Math.min(justificationText.implicitWidth",
-            "    Text {\n      anchors.horizontalCenter: card.horizontalCenter\n      anchors.top: card.bottom\n      anchors.topMargin: Style.space(10)\n      visible: root.fingerprintMode && root.faceConfigured && (root.faceState === \"choose\" || root.faceState === \"scanning\")\n      text: root.faceState === \"choose\" ? \"Enter or click for Omafaze  ·  type for password\"\n        : root.faceLive === \"turn-left\" ? \"←  Turn your head left\"\n        : root.faceLive === \"turn-right\" ? \"Turn your head right  →\"\n        : root.faceLive === \"turn-back\" ? \"Face the camera again\"\n        : \"Look at the screen\"\n      color: root.foreground\n      opacity: 0.7\n      font.family: root.fontFamily\n      font.pixelSize: Style.font.bodySmall\n    }\n\n    Rectangle {\n      width: Math.min(justificationText.implicitWidth"
+            [
+              "    Rectangle {\n      width: Math.min(justificationText.implicitWidth",
+              "    Text {\n      anchors.horizontalCenter: card.horizontalCenter\n      anchors.top: card.bottom\n      anchors.topMargin: Style.space(10)\n      visible: root.fingerprintMode && root.faceConfigured && (root.faceState === \"choose\" || root.faceState === \"scanning\")\n      textFormat: Text.PlainText\n      text: root.faceState === \"choose\" ? \"Enter or click for Omafaze  ·  type for password\"\n        : root.faceLive === \"turn-left\" ? \"←  Turn your head left\"\n        : root.faceLive === \"turn-right\" ? \"Turn your head right  →\"\n        : root.faceLive === \"turn-back\" ? \"Face the camera again\"\n        : root.faceLive === \"attention\" ? \"Open your eyes and look at the screen\"\n        : \"Look at the screen\"\n      color: root.foreground\n      opacity: 0.7\n      font.family: root.fontFamily\n      font.pixelSize: Style.font.bodySmall\n    }\n\n    Rectangle {\n      width: Math.min(justificationText.implicitWidth"
+            ],
+            [
+              "    Rectangle {\n      id: cancelPill\n",
+              "    Text {\n      anchors.horizontalCenter: card.horizontalCenter\n      anchors.top: cancelPill.visible ? cancelPill.bottom : card.bottom\n      anchors.topMargin: Style.space(10)\n      visible: root.fingerprintMode && root.faceConfigured && (root.faceState === \"choose\" || root.faceState === \"scanning\")\n      textFormat: Text.PlainText\n      text: root.faceState === \"choose\" ? \"Enter or click for Omafaze  ·  type for password\"\n        : root.faceLive === \"turn-left\" ? \"←  Turn your head left\"\n        : root.faceLive === \"turn-right\" ? \"Turn your head right  →\"\n        : root.faceLive === \"turn-back\" ? \"Face the camera again\"\n        : root.faceLive === \"attention\" ? \"Open your eyes and look at the screen\"\n        : \"Look at the screen\"\n      color: root.foreground\n      opacity: 0.7\n      font.family: root.fontFamily\n      font.pixelSize: Style.font.bodySmall\n    }\n\n    Rectangle {\n      id: cancelPill\n"
+            ]
           ],
           [
-            "    function onAuthenticationRequestCancelled() {\n      root.closing = true\n      closeTimer.restart()\n    }\n",
-            "    function onAuthenticationRequestCancelled() {\n      root.closing = true\n      closeTimer.restart()\n      // Cancelled by polkit (the asking program went away): end Omafaze too.\n      if (root.faceState === \"choose\" || root.faceState === \"scanning\") root.chooseFace(\"password\")\n    }\n"
+            [
+              "    function onAuthenticationRequestCancelled() {\n      root.closing = true\n      closeTimer.restart()\n    }\n",
+              "    function onAuthenticationRequestCancelled() {\n      root.closing = true\n      closeTimer.restart()\n      // Cancelled by polkit (the asking program went away): end Omafaze too.\n      if (root.faceState === \"choose\" || root.faceState === \"scanning\") root.chooseFace(\"password\")\n    }\n"
+            ],
+            [
+              "    function onAuthenticationRequestCancelled() {\n      root.dismissPolkit()\n    }\n",
+              "    function onAuthenticationRequestCancelled() {\n      if (root.faceState === \"choose\" || root.faceState === \"scanning\") root.chooseFace(\"password\")\n      root.dismissPolkit()\n    }\n"
+            ]
+          ],
+          [
+            [
+              "  function authorizationLabel(message) {\n    return message ?",
+              "  function authorizationLabel(message) {\n    return message ?"
+            ],
+            [
+              "    return Qt.resolvedUrl(\"../agents/assets/\" + currentAgent.mark + suffix)\n",
+              "    return Qt.resolvedUrl(\"file://\" + Quickshell.env(\"OMARCHY_PATH\") + \"/shell/plugins/agents/assets/\" + currentAgent.mark + suffix)\n"
+            ]
           ]
         ]
       ],
@@ -249,11 +315,11 @@
           ],
           [
             "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n  }\n",
-            "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n    facePamConfigured = String(raw || \"\").indexOf(\"omafaze-pam\") !== -1\n  }\n\n  function refreshFace() {\n    if (!faceReadyProc.running) faceReadyProc.running = true\n  }\n\n  function loadFaceStatus(raw) {\n    try {\n      var status = JSON.parse(String(raw || \"{}\"))\n      if (status.service !== \"polkit\" || status.at * 1000 < flowStartedAt - 2000) return\n      var state = String(status.state || \"\")\n      // The webcam's head-turn prompts are still a scan, with a live hint.\n      faceLive = state.indexOf(\"turn-\") === 0 ? state : \"\"\n      if (faceLive !== \"\") state = \"scanning\"\n      faceState = state === \"choose\" || state === \"scanning\" || state === \"success\" || state === \"failure\" ? state : \"idle\"\n    } catch (e) {}\n  }\n\n  // Ask first: the camera waits until the person picks Omafaze (Enter or a\n  // click). Typing picks the password instead, and what was typed is kept\n  // for the password field polkit asks for next.\n  function chooseFace(choice) {\n    if (faceChooseProc.running) return\n    faceState = choice === \"face\" ? \"scanning\" : \"idle\"\n    faceChooseProc.command = [\"@PREFIX@/bin/omafaze\", \"choose\", choice]\n    faceChooseProc.running = true\n  }\n\n  function takeTyping(event) {\n    if (event.key === Qt.Key_Backspace) {\n      pendingPassword = pendingPassword.slice(0, -1)\n      return true\n    }\n    var text = String(event.text || \"\")\n    if (text.length === 0 || text.charCodeAt(0) < 32) return false\n    pendingPassword += text\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n    return true\n  }\n"
+            "  function loadPamConfig(raw) {\n    fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)\n    facePamConfigured = String(raw || \"\").indexOf(\"omafaze-pam\") !== -1\n  }\n\n  function refreshFace() {\n    if (!faceReadyProc.running) faceReadyProc.running = true\n  }\n\n  function loadFaceStatus(raw) {\n    try {\n      var status = JSON.parse(String(raw || \"{}\"))\n      if (status.service !== \"polkit\" || status.at * 1000 < flowStartedAt - 2000) return\n      var state = String(status.state || \"\")\n      // Attention and head-turn hints are part of the scan.\n      faceLive = (state === \"attention\" || state.indexOf(\"turn-\") === 0) ? state : \"\"\n      if (faceLive !== \"\") state = \"scanning\"\n      faceState = state === \"choose\" || state === \"scanning\" || state === \"success\" || state === \"failure\" ? state : \"idle\"\n    } catch (e) {}\n  }\n\n  // Ask first: the camera waits until the person picks Omafaze (Enter or a\n  // click). Typing picks the password instead, and what was typed is kept\n  // for the password field polkit asks for next.\n  function chooseFace(choice) {\n    if (faceChooseProc.running) return\n    faceState = choice === \"face\" ? \"scanning\" : \"idle\"\n    faceChooseProc.command = [\"@PREFIX@/bin/omafaze\", \"choose\", choice]\n    faceChooseProc.running = true\n  }\n\n  function takeTyping(event) {\n    if (event.key === Qt.Key_Backspace) {\n      pendingPassword = pendingPassword.slice(0, -1)\n      return true\n    }\n    var text = String(event.text || \"\")\n    if (text.length === 0 || text.charCodeAt(0) < 32) return false\n    pendingPassword += text\n    if (faceState === \"choose\" || faceState === \"scanning\") chooseFace(\"password\")\n    return true\n  }\n"
           ],
           [
             "  function beginFlow() {\n    closeTimer.stop()\n    closing = false\n",
-            "  function beginFlow() {\n    closeTimer.stop()\n    closeTimer.interval = 300\n    closing = false\n    flowStartedAt = Date.now()\n    faceState = \"idle\"\n    pendingPassword = \"\"\n    refreshFace()\n"
+            "  function beginFlow() {\n    closeTimer.stop()\n    closeTimer.interval = 300\n    closing = false\n    flowStartedAt = Date.now()\n    faceState = \"idle\"\n    faceLive = \"\"\n    pendingPassword = \"\"\n    refreshFace()\n"
           ],
           [
             "    function onAuthenticationSucceeded() {\n      root.closing = true\n      closeTimer.restart()\n",
@@ -285,7 +351,7 @@
           ],
           [
             "    Rectangle {\n      width: Math.min(justificationText.implicitWidth",
-            "    Text {\n      anchors.horizontalCenter: card.horizontalCenter\n      anchors.top: card.bottom\n      anchors.topMargin: Style.space(10)\n      visible: root.fingerprintMode && root.faceConfigured && (root.faceState === \"choose\" || root.faceState === \"scanning\")\n      text: root.faceState === \"choose\" ? \"Enter or click for Omafaze  ·  type for password\"\n        : root.faceLive === \"turn-left\" ? \"←  Turn your head left\"\n        : root.faceLive === \"turn-right\" ? \"Turn your head right  →\"\n        : root.faceLive === \"turn-back\" ? \"Face the camera again\"\n        : \"Look at the screen\"\n      color: root.foreground\n      opacity: 0.7\n      font.family: root.fontFamily\n      font.pixelSize: Style.font.bodySmall\n    }\n\n    Rectangle {\n      width: Math.min(justificationText.implicitWidth"
+            "    Text {\n      anchors.horizontalCenter: card.horizontalCenter\n      anchors.top: card.bottom\n      anchors.topMargin: Style.space(10)\n      visible: root.fingerprintMode && root.faceConfigured && (root.faceState === \"choose\" || root.faceState === \"scanning\")\n      textFormat: Text.PlainText\n      text: root.faceState === \"choose\" ? \"Enter or click for Omafaze  ·  type for password\"\n        : root.faceLive === \"turn-left\" ? \"←  Turn your head left\"\n        : root.faceLive === \"turn-right\" ? \"Turn your head right  →\"\n        : root.faceLive === \"turn-back\" ? \"Face the camera again\"\n        : root.faceLive === \"attention\" ? \"Open your eyes and look at the screen\"\n        : \"Look at the screen\"\n      color: root.foreground\n      opacity: 0.7\n      font.family: root.fontFamily\n      font.pixelSize: Style.font.bodySmall\n    }\n\n    Rectangle {\n      width: Math.min(justificationText.implicitWidth"
           ],
           [
             "    function onAuthenticationRequestCancelled() {\n      root.closing = true\n      closeTimer.restart()\n    }\n",

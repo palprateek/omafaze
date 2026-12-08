@@ -12,8 +12,15 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-type FileSpec = (String, String, Vec<(String, String)>);
+type FileSpec = (String, String, Vec<Patch>);
 type Profile = (String, Vec<FileSpec>);
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Patch {
+    Exact((String, String)),
+    Alternatives(Vec<(String, String)>),
+}
 
 const OWN_FILES: [&str; 6] = [
     "manifest.json",
@@ -33,7 +40,7 @@ and polkit dialog plus the Omafaze patches.
 <prefix> is where Omafaze is installed (/usr for the package, /usr/local
 for the git install); the plugin calls <prefix>/bin/omafaze.
 
-Omarchy 4.0 and 4.5 need different anchors; the file set whose anchors all
+Omarchy versions need different anchors; the file set whose anchors all
 match the installed Omarchy is used. Fails without writing <out-dir> when no
 set matches or a patch anchor is missing or ambiguous, so an Omarchy update
 can never leave a half-patched lock screen.";
@@ -98,8 +105,25 @@ fn apply(root: &Path, files: &[FileSpec]) -> Result<Patched, String> {
         result
             .hashes
             .insert(source.clone(), Value::String(digest(&bytes)));
-        for (number, (old, new)) in patches.iter().enumerate() {
-            let count = text.matches(old).count();
+        for (number, patch) in patches.iter().enumerate() {
+            let alternatives = match patch {
+                Patch::Exact(pair) => std::slice::from_ref(pair),
+                Patch::Alternatives(pairs) => pairs.as_slice(),
+            };
+            let Some(first) = alternatives.first() else {
+                return Err("patch has no anchors".into());
+            };
+            let mut matches = alternatives.iter().filter(|(old, _)| text.contains(old));
+            let found = matches.next();
+            if matches.next().is_some() {
+                result.problems.push(format!(
+                    "{source} patch {}: multiple alternative anchors matched",
+                    number + 1,
+                ));
+                continue;
+            }
+            let (old, new) = found.unwrap_or(first);
+            let count = found.map_or(0, |_| text.matches(old).count());
             if count == 1 {
                 text = text.replacen(old, new, 1);
             } else {
@@ -359,6 +383,34 @@ mod tests {
             ascii_json(&json!({"a": "é🙂"}))?,
             "{\n  \"a\": \"\\u00e9\\ud83d\\ude42\"\n}\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn alternatives_require_exactly_one_unambiguous_anchor() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let specs: Vec<FileSpec> = serde_json::from_value(json!([[
+            "stock.qml",
+            "plugin.qml",
+            [[["older", "patched older"], ["newer", "patched newer"]]]
+        ]]))
+        .map_err(|err| err.to_string())?;
+        for (source, expected) in [
+            ("older", Some("patched older")),
+            ("newer", Some("patched newer")),
+            ("older newer", None),
+            ("newer newer", None),
+            ("unknown", None),
+        ] {
+            fs::write(dir.path().join("stock.qml"), source).map_err(|err| err.to_string())?;
+            let output = apply(dir.path(), &specs)?;
+            assert_eq!(output.problems.is_empty(), expected.is_some(), "{source}");
+            assert_eq!(
+                output.files["plugin.qml"].as_str(),
+                Some(expected.unwrap_or(source)),
+                "{source}"
+            );
+        }
         Ok(())
     }
 
