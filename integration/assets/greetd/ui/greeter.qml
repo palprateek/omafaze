@@ -9,13 +9,12 @@ import Quickshell.Services.Greetd
 // (omarchy-system-login writes it). greetd checks the password through PAM and
 // starts that user's session.
 //
-// Omafaze scans a face once, by itself, after the screen settles. greetd
-// runs the PAM stack before it ever prompts, so the helper sees no password
-// yet and looks through the camera; a face attempt therefore queues no
-// response. If the scan misses, PAM's password prompt arrives in the same
-// greetd session and this screen shows the field to answer it, so a face
-// failure never locks anyone out. A password typed up front is held for
-// that prompt and answered with it.
+// Omafaze scans a face once, by itself, after the screen settles. The PAM
+// helper runs first in the stack and asks through greetd for the password:
+// an empty answer is the face request, and the camera looks. A typed answer
+// skips the camera and goes straight to PAM's password check. If the scan
+// misses, the attempt ends and this screen shows the field again, so a face
+// failure never locks anyone out.
 ShellRoot {
   id: root
 
@@ -31,15 +30,12 @@ ShellRoot {
     editable: root.phase === "password" || root.phase === "scan"
   }
   property real progress: 0
-  // A typed password held for PAM's prompt, if one was submitted before the
-  // prompt arrived. A face attempt holds nothing.
+  // The answer held for the helper's prompt: an empty string asks for a face
+  // scan, anything else skips the camera for PAM's password check.
   property string pending: ""
   property bool responseReady: false
   // True from createSession until greetd launches the session or refuses it.
   property bool sessionOpen: false
-  // True while PAM waits for a password after the face attempt, in the same
-  // greetd session.
-  property bool awaitingPassword: false
   // Only one automatic scan per screen. Enter on the empty field retries.
   property bool autoTried: false
   property string message: ""
@@ -78,19 +74,18 @@ ShellRoot {
     pending = ""
     responseReady = false
     sessionOpen = false
-    awaitingPassword = false
     phase = "password"
     message = text
   }
 
-  // A face attempt queues no response: the PAM helper runs before PAM's
-  // first prompt, sees no password, and looks through the camera.
+  // An empty answer to the helper's prompt is the face request: the helper
+  // sees no typed password and looks through the camera.
   function startFace() {
     if (root.phase !== "password" || root.sessionOpen) return
     password.clear()
     password.failed = false
     pending = ""
-    responseReady = false
+    responseReady = true
     sessionOpen = true
     phase = "scan"
     message = "Look at the camera, or type your password"
@@ -100,8 +95,8 @@ ShellRoot {
 
   function submit() {
     if (phase === "scan") {
-      // A password typed while the camera scans is held for PAM's prompt;
-      // the scan itself is not interrupted.
+      // A password typed while the camera scans cannot interrupt it. Hold it
+      // for a fresh attempt if the scan misses (see onAuthFailure).
       const typed = password.take()
       if (typed !== "") {
         pending = typed
@@ -110,30 +105,14 @@ ShellRoot {
       }
       return
     }
-    if (phase !== "password") return
+    if (phase !== "password" || sessionOpen) return
     const typed = password.take()
     autoTried = true
-    if (awaitingPassword) {
-      // PAM is waiting for this answer in the same attempt. An empty Enter
-      // answers empty, which ends the attempt; Enter again rescans.
-      awaitingPassword = false
-      phase = "progress"
-      message = typed === "" ? "" : "Signing in…"
-      fakeProgress.restart()
-      Greetd.respond(typed)
-      return
-    }
-    if (sessionOpen) return
     sessionOpen = true
-    if (typed === "") {
-      phase = "scan"
-      message = "Look at the camera, or type your password"
-    } else {
-      // Held for PAM's prompt, which follows the helper's scan.
-      phase = "progress"
-      pending = typed
-      responseReady = true
-    }
+    pending = typed
+    responseReady = true
+    phase = typed === "" ? "scan" : "progress"
+    message = typed === "" ? "Look at the camera, or type your password" : ""
     fakeProgress.restart()
     Greetd.createSession(user)
   }
@@ -173,16 +152,12 @@ ShellRoot {
         Greetd.respond(answer)
         return
       }
-      // The face attempt has finished and PAM asks again: keep this greetd
-      // session and let the field take the password. A wrong password still
-      // ends the session below, as greetd reports the failure.
-      root.sessionOpen = true
-      root.awaitingPassword = true
-      root.phase = "password"
+      // A prompt with nothing queued (a password change for an expired one,
+      // say) has no answer here, as at the stock screen.
+      Greetd.cancelSession()
       root.password.failed = true
-      root.message = "Face not recognized — use your password"
-      fakeProgress.stop()
-      root.progress = 0
+      root.reset("Login failed — use your password")
+      root.autoTried = true
     }
 
     function onReadyToLaunch() {
@@ -193,9 +168,20 @@ ShellRoot {
     }
 
     function onAuthFailure(message) {
+      root.autoTried = true
+      if (root.responseReady && root.pending !== "") {
+        // A password typed during the scan missed with it; sign in with it
+        // in a fresh attempt instead of making the user type again.
+        root.password.failed = true
+        root.sessionOpen = true
+        root.phase = "progress"
+        root.message = "Signing in…"
+        fakeProgress.restart()
+        Greetd.createSession(user)
+        return
+      }
       root.password.failed = true
       root.reset("Password not accepted — try again")
-      root.autoTried = true
     }
 
     function onError(error) {
