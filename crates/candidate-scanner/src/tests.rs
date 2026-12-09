@@ -153,6 +153,7 @@ fn config(camera: Camera) -> Config {
         match_frames: 2,
         attention: true,
         head_turns: false,
+        ir_enhance: false,
         diagnostic: false,
     }
 }

@@ -72,6 +72,11 @@ pub struct Config {
     /// Minimum real-class probability for a frame to count as live.
     pub rgb_pad_threshold: f32,
     pub head_turns: bool,
+    /// Software rescue for grainy IR cameras: detection runs on a
+    /// temporally averaged, locally contrast-equalised frame and identity
+    /// on the equalised current frame. Off by default; thresholds,
+    /// attention and liveness are untouched either way.
+    pub ir_enhance: bool,
     /// `auto` or an explicit `/dev/v4l/by-id/...` stable path.
     pub device: String,
     /// `auto` (never write), `on` (enable a recognised IR emitter control
@@ -155,6 +160,7 @@ impl Default for Config {
             rgb_pad: true,
             rgb_pad_threshold: 0.85,
             head_turns: false,
+            ir_enhance: false,
             device: "auto".into(),
             emitter: "auto".into(),
             roi_metering: true,
@@ -249,6 +255,7 @@ impl Config {
                 "rgb_pad" => cfg.rgb_pad = onoff(raw, key)?,
                 "rgb_pad_threshold" => cfg.rgb_pad_threshold = number(raw, key)?,
                 "head_turns" => cfg.head_turns = onoff(raw, key)?,
+                "ir_enhance" => cfg.ir_enhance = onoff(raw, key)?,
                 "device" => cfg.device = raw.to_string(),
                 "emitter" => cfg.emitter = raw.to_string(),
                 "roi_metering" => cfg.roi_metering = onoff(raw, key)?,
@@ -444,6 +451,7 @@ impl Config {
             "rgb_pad" => self.rgb_pad = onoff(value, key)?,
             "rgb_pad_threshold" => self.rgb_pad_threshold = number(value, key)?,
             "head_turns" => self.head_turns = onoff(value, key)?,
+            "ir_enhance" => self.ir_enhance = onoff(value, key)?,
             "device" => self.device = value.to_string(),
             "emitter" => self.emitter = value.to_string(),
             "roi_metering" => self.roi_metering = onoff(value, key)?,
@@ -507,6 +515,7 @@ impl Config {
         line!("rgb_pad", if self.rgb_pad { "on" } else { "off" });
         line!("rgb_pad_threshold", self.rgb_pad_threshold);
         line!("head_turns", if self.head_turns { "on" } else { "off" });
+        line!("ir_enhance", if self.ir_enhance { "on" } else { "off" });
         line!("device", self.device);
         line!("emitter", self.emitter);
         line!("roi_metering", if self.roi_metering { "on" } else { "off" });

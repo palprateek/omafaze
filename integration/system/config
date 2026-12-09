@@ -42,6 +42,11 @@ threshold_rgb=0.60
 # IR camera: auto picks the greyscale camera named "IR".
 device=auto
 
+# Grainy IR cameras whose frames clip the face to white can be steadied in
+# software (frame averaging + local contrast) before matching. Opt-in;
+# thresholds, attention and liveness are unchanged.
+ir_enhance=off
+
 # Check the public GitHub release page shortly after login, then once a day,
 # and show a desktop notification when a newer Omafaze release is available.
 # Turn the check off with: omafaze set update_check off

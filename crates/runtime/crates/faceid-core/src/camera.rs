@@ -67,7 +67,7 @@ fn formats_say_ir(formats: &[PixelFormat], name: &str) -> bool {
     let rgb = formats.iter().any(|f| {
         matches!(
             f,
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Nv12
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Nv12 | PixelFormat::Xr24
         )
     });
     grey && (!rgb || name_says_ir(name))
@@ -183,7 +183,8 @@ fn choose_format(formats: &[PixelFormat], is_ir: bool) -> PixelFormat {
         ]
     } else {
         // NV12 comes after the formats that were already working, so adding
-        // Asahi/libcamera support never displaces an existing webcam.
+        // Asahi/libcamera support never displaces an existing webcam. XR24
+        // (libcamera's V4L2 adapter) is last for the same reason.
         &[
             PixelFormat::Yuyv,
             PixelFormat::Mjpeg,
@@ -191,6 +192,7 @@ fn choose_format(formats: &[PixelFormat], is_ir: bool) -> PixelFormat {
             PixelFormat::Grey8,
             PixelFormat::Rgb24,
             PixelFormat::Bgr24,
+            PixelFormat::Xr24,
         ]
     };
     for want in order {
@@ -214,6 +216,7 @@ impl From<PixelFormat> for FourCC {
             PixelFormat::Mjpeg => b"MJPG",
             PixelFormat::Rgb24 => b"RGB3",
             PixelFormat::Bgr24 => b"BGR3",
+            PixelFormat::Xr24 => b"XR24",
             PixelFormat::Unknown(cc) => return FourCC::new(&cc),
         };
         FourCC::new(cc)

@@ -31,7 +31,7 @@ Usage: omafaze <command>
   remove <N|all>             remove appearance N (see status) or all of them
   enable  <place...|all>     use Omafaze for: lock login sudo polkit
   disable <place...|all>     stop using Omafaze there (password only)
-  set <key> <value>          attention on|off, confirm on|off, head_turns on|off, threshold, match_frames,
+  set <key> <value>          attention on|off, confirm on|off, head_turns on|off, ir_enhance on|off, threshold, match_frames,
                              timeout_{sudo,polkit,lock,login,choose}
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation
@@ -144,7 +144,7 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
             matches!(value.len(), 2 | 3) && digits(value),
             "must be 30-300",
         ),
-        "attention" | "confirm" | "rgb_fallback" | "head_turns" | "update_check" => {
+        "attention" | "confirm" | "rgb_fallback" | "head_turns" | "update_check" | "ir_enhance" => {
             (matches!(value, "on" | "off"), "must be on or off")
         }
         "device" => (
@@ -517,6 +517,7 @@ struct Status<'a> {
     camera_kind: &'a str,
     rgb_fallback: bool,
     head_turns: bool,
+    ir_enhance: bool,
     update_check: bool,
     login_supported: bool,
     autologin: bool,
@@ -580,6 +581,7 @@ fn status(json: bool) -> CliResult {
             camera_kind: kind,
             rgb_fallback: toggle_default_on(&config, "rgb_fallback"),
             head_turns: config_get(&config, "head_turns", "off") == "on",
+            ir_enhance: config_get(&config, "ir_enhance", "off") == "on",
             update_check: toggle_default_on(&config, "update_check"),
             login_supported,
             autologin,

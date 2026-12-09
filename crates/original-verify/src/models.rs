@@ -41,7 +41,8 @@ impl<'a> VerificationModels<'a> {
                     .transpose()
                     .map_err(|_| Error::Models)
             });
-            let recognition = h_rec.join().map_err(|_| Error::Models)??;
+            let mut recognition = h_rec.join().map_err(|_| Error::Models)??;
+            recognition.set_ir_enhance(cfg.ir_enhance && cfg.camera == Camera::Ir);
             let attention = h_att.join().map_err(|_| Error::Models)??;
             let liveness = h_live.join().map_err(|_| Error::Models)??;
             Ok::<_, Error>((recognition, attention, liveness))

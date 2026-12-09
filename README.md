@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-14` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-15` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-14
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-15
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -77,7 +77,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
@@ -161,6 +161,8 @@ No Windows Hello IR sensor? Omafaze uses your regular webcam across all four sur
 
 For maximum security on a webcam, enable randomized active **Head turns** (`omafaze set head_turns on`) so prerecorded video cannot anticipate the prompt, or restrict face unlock strictly to IR hardware with `omafaze set rgb_fallback off`. Webcam and IR galleries are stored separately.
 
+Some grainy IR cameras clip the face to white and ignore their metering controls, so enrollment stalls ("Hold still") with detection confidence below the gate. **Improve noisy cameras** (`omafaze set ir_enhance on`, Settings) steadies each lit frame by averaging it with the previous one and adds local contrast before matching; thresholds, attention and liveness are unchanged. Re-enroll with it on if matching stays weak.
+
 ---
 
 ## Performance
@@ -226,7 +228,7 @@ flowchart LR
 | `omafaze test` | Live camera test with similarity scores, eye/gaze state, and liveness diagnostics |
 | `omafaze rename <N> <name>` / `remove <N\|all>` | Manage enrolled appearances |
 | `omafaze enable\|disable <place\|all>` | Toggle `lock`, `login`, `sudo`, or `polkit` |
-| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `rgb_fallback`, `update_check`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
+| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `ir_enhance`, `rgb_fallback`, `update_check`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
 | `omafaze cameras` / `emitter` | List V4L2 cameras or verify whether the IR illuminator pulses |
 | `omafaze doctor` | Run diagnostics |
 | `omafaze update [--check]` | Refresh the shell plugin after a package upgrade and report newer releases (`sync` still works) |

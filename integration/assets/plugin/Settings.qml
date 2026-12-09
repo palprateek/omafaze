@@ -508,6 +508,21 @@ Item {
               onToggled: root.run(["set", "head_turns", checked ? "off" : "on"],
                 "Head turns " + (checked ? "off" : "on"))
             }
+
+            SettingRow {
+              visible: !root.webcam
+              width: parent.width
+              title: "Improve noisy cameras"
+              detail: "For grainy IR cameras: steady the picture and add local contrast before matching"
+              checked: root.status.irEnhance === true
+              busy: actionProc.running
+              interactive: root.status.installed === true && !actionProc.running
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onToggled: root.run(["set", "ir_enhance", checked ? "off" : "on"],
+                "Improve noisy cameras " + (checked ? "off" : "on"))
+            }
           }
 
           PanelSeparator { foreground: root.foreground }

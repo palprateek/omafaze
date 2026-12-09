@@ -11,7 +11,7 @@ Usage: omafaze <command>
   remove <N|all>             remove appearance N (see status) or all of them
   enable  <place...|all>     use Omafaze for: lock login sudo polkit
   disable <place...|all>     stop using Omafaze there (password only)
-  set <key> <value>          attention on|off, confirm on|off, head_turns on|off, threshold, match_frames,
+  set <key> <value>          attention on|off, confirm on|off, head_turns on|off, ir_enhance on|off, threshold, match_frames,
                              timeout_{sudo,polkit,lock,login,choose}
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation

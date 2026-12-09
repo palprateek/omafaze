@@ -29,7 +29,7 @@ work=$(mktemp -d)
 cp packaging/PKGBUILD "$work/"
 BUILDDIR="$work/build" PKGDEST="$work" makepkg -D "$work" --nosign
 
-package="$work/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
+package="$work/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
 pacman -Qip "$package"
 check=$(mktemp -d)
 bsdtar -xf "$package" -C "$check" usr

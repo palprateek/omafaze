@@ -161,6 +161,7 @@ fn run() -> Result<(), String> {
         match_frames: u8::try_from(cfg.match_frames).map_err(|_| "invalid match_frames")?,
         attention: cfg.attention,
         head_turns: cfg.head_turns,
+        ir_enhance: cfg.ir_enhance,
         diagnostic,
     };
     if mode == "enroll" {

@@ -17,6 +17,9 @@ pub enum PixelFormat {
     Mjpeg,
     Rgb24,
     Bgr24,
+    /// XRGB8888 as exposed by libcamera's V4L2 adapter (`XR24`): four bytes
+    /// per pixel in B, G, R, unused order on little-endian hosts.
+    Xr24,
     Unknown([u8; 4]),
 }
 
@@ -30,6 +33,7 @@ impl PixelFormat {
             b"MJPG" | b"JPEG" => Self::Mjpeg,
             b"RGB3" | b"RGB4" => Self::Rgb24,
             b"BGR3" | b"BGR4" => Self::Bgr24,
+            b"XR24" => Self::Xr24,
             other => Self::Unknown(*other),
         }
     }
@@ -147,15 +151,21 @@ impl Frame {
                     out[y * w..(y + 1) * w].copy_from_slice(&self.bytes[src..src + w]);
                 }
             }
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 => {
-                let b_offset = if self.format == PixelFormat::Bgr24 {
-                    0
-                } else {
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Xr24 => {
+                // XR24 packs B, G, R, unused (little-endian XRGB8888).
+                let b_offset = if self.format == PixelFormat::Rgb24 {
                     2
+                } else {
+                    0
+                };
+                let step = if self.format == PixelFormat::Xr24 {
+                    4
+                } else {
+                    3
                 };
                 for y in 0..h {
                     for x in 0..w {
-                        let i = y * stride + x * 3;
+                        let i = y * stride + x * step;
                         if i + 2 >= self.bytes.len() {
                             continue;
                         }
@@ -299,6 +309,20 @@ impl Frame {
                 for y in 0..h {
                     for x in 0..w {
                         let src = y * stride + x * 3;
+                        if src + 2 >= self.bytes.len() {
+                            continue;
+                        }
+                        let o = (y * w + x) * 3;
+                        out[o] = self.bytes[src + 2];
+                        out[o + 1] = self.bytes[src + 1];
+                        out[o + 2] = self.bytes[src];
+                    }
+                }
+            }
+            PixelFormat::Xr24 => {
+                for y in 0..h {
+                    for x in 0..w {
+                        let src = y * stride + x * 4;
                         if src + 2 >= self.bytes.len() {
                             continue;
                         }
@@ -772,6 +796,32 @@ mod tests {
         assert_eq!((sx, sy), (2.0, 2.0));
         assert_eq!(tensor[0], 100.0); // raw 0..255, not normalised
         assert_eq!(tensor[3 * 16 - 1], 0.0); // bottom-right pad stays black
+    }
+
+    #[test]
+    fn xr24_drops_the_padding_byte_and_decodes_luma() {
+        assert_eq!(PixelFormat::from_fourcc(b"XR24"), PixelFormat::Xr24);
+        // Memory order is B, G, R, unused (little-endian XRGB8888).
+        let frame = Frame::new(
+            2,
+            1,
+            PixelFormat::Xr24,
+            vec![10, 20, 30, 99, 40, 50, 60, 99],
+        );
+        let rgb = frame.rgb().unwrap();
+        assert_eq!(rgb.at(0, 0), [30, 20, 10]);
+        assert_eq!(rgb.at(1, 0), [60, 50, 40]);
+        let grey = frame.grey().unwrap();
+        assert_eq!(
+            grey.at(0, 0),
+            (0.299 * 30.0 + 0.587 * 20.0 + 0.114 * 10.0) as u8
+        );
+        assert_eq!(
+            grey.at(1, 0),
+            (0.299 * 60.0 + 0.587 * 50.0 + 0.114 * 40.0) as u8
+        );
+        // XR24 is a colour format, never an IR-native one.
+        assert!(!PixelFormat::Xr24.is_ir_native());
     }
 
     #[test]

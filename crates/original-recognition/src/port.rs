@@ -2,6 +2,7 @@
 
 mod align;
 mod detect;
+mod enhance;
 mod shape;
 
 pub use align::align_crop;
@@ -68,6 +69,11 @@ pub struct Recognition {
     recognizer: OnnxCompiled,
     recognizer_ws: OnnxWs,
     yunet_buf: Vec<f32>,
+    /// Grainy-IR rescue (see `enhance`): detection on an averaged,
+    /// equalised frame, identity on the equalised current frame.
+    ir_enhance: bool,
+    /// Previous raw grey plane (with dimensions) for temporal averaging.
+    prev_grey: Option<(usize, usize, Vec<u8>)>,
 }
 
 impl Recognition {
@@ -97,10 +103,67 @@ impl Recognition {
             recognizer: rec.0,
             recognizer_ws: rec.1,
             yunet_buf: Vec::new(),
+            ir_enhance: false,
+            prev_grey: None,
         })
     }
 
+    /// Turn the noisy-IR rescue on or off. Callers enable it only for the
+    /// IR lane; the webcam path is never enhanced.
+    pub fn set_ir_enhance(&mut self, on: bool) {
+        self.ir_enhance = on;
+        if !on {
+            self.prev_grey = None;
+        }
+    }
+
+    /// The frame detection should see when enhancement is on: the current
+    /// grey plane averaged with the previous one, then CLAHE. The previous
+    /// raw plane is remembered either way. `None` keeps the raw frame.
+    fn detection_frame(&mut self, frame: &Frame) -> Option<Frame> {
+        let (width, height) = frame.size();
+        let current = frame.grey();
+        if current.len() != width * height {
+            return None;
+        }
+        let blended = match &self.prev_grey {
+            Some((pw, ph, previous))
+                if *pw == width && *ph == height && previous.len() == current.len() =>
+            {
+                enhance::blend(current, previous)
+            }
+            _ => current.to_vec(),
+        };
+        self.prev_grey = Some((width, height, current.to_vec()));
+        let equalised = enhance::clahe(&blended, width, height);
+        enhance::frame_from_grey(frame, &equalised)
+    }
+
+    /// Identity reads the CLAHE-equalised current frame (no averaging, so
+    /// a head turn cannot blur the embedding). `None` keeps the raw frame.
+    fn identity_frame(&self, frame: &Frame) -> Option<Frame> {
+        let (width, height) = frame.size();
+        let current = frame.grey();
+        if current.len() != width * height {
+            return None;
+        }
+        let equalised = enhance::clahe(current, width, height);
+        enhance::frame_from_grey(frame, &equalised)
+    }
+
     pub fn detect(&mut self, frame: &Frame, min_width: f32) -> Result<Detection, Error> {
+        let owned;
+        let frame = if self.ir_enhance {
+            match self.detection_frame(frame) {
+                Some(enhanced) => {
+                    owned = enhanced;
+                    &owned
+                }
+                None => frame,
+            }
+        } else {
+            frame
+        };
         let shape = frame.write_yunet_nchw(&mut self.yunet_buf)?;
         let [_, _, height, width] = shape;
         let tensor = TensorRef::from_array_view((shape, self.yunet_buf.as_slice()))?;
@@ -113,6 +176,18 @@ impl Recognition {
     }
 
     pub fn embed(&mut self, frame: &Frame, face: &Face) -> Result<Embedding, Error> {
+        let owned;
+        let frame = if self.ir_enhance {
+            match self.identity_frame(frame) {
+                Some(enhanced) => {
+                    owned = enhanced;
+                    &owned
+                }
+                None => frame,
+            }
+        } else {
+            frame
+        };
         let inv = align::inverse_similarity(&face.landmarks)?;
         omafaze_original_frame::warp_bgr_to_rgb_f32(
             frame,

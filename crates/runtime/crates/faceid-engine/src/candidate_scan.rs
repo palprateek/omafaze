@@ -179,6 +179,7 @@ fn donor_config(cfg: &Config, service: &str, camera: Camera) -> DonorConfig {
         match_frames: cfg.match_frames.clamp(1, 5) as u8,
         attention: cfg.attention,
         head_turns: cfg.head_turns,
+        ir_enhance: cfg.ir_enhance,
         diagnostic: false,
     }
 }

@@ -308,6 +308,7 @@ pub fn enroll(
     preflight(&mut frames, preflight_frames, channel)?;
     let env = inference_runtime()?;
     let mut recognition = Recognition::open(&env, model_dir).map_err(|_| Error::Models)?;
+    recognition.set_ir_enhance(cfg.ir_enhance && cfg.camera == Camera::Ir);
     let mut attention = match Attention::open(&env, model_dir) {
         Ok(attention) => Some(attention),
         Err(_) if !cfg.attention => None,

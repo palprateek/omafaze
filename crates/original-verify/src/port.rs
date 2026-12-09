@@ -29,6 +29,9 @@ pub struct Config {
     pub match_frames: u8,
     pub attention: bool,
     pub head_turns: bool,
+    /// Noisy-IR rescue in detector/recognizer (see original-recognition
+    /// `enhance`); the donor applies it only on the IR lane.
+    pub ir_enhance: bool,
     pub diagnostic: bool,
 }
 
