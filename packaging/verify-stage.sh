@@ -22,7 +22,7 @@ units=$usr/lib/systemd/system
     die 'package must contain no transaction hook or enabled unit'
 while IFS= read -r entry; do
     case "$entry" in
-        usr/bin/omafaze|usr/lib/omafaze/omafaze-engine|usr/lib/omafaze/omafaze-pam|usr/share/omafaze/hooks/post-update) ;;
+        usr/bin/omafaze|usr/lib/omafaze/omafaze-engine|usr/lib/omafaze/omafaze-pam|usr/share/omafaze/greetd/greeter|usr/share/omafaze/hooks/post-update) ;;
         *) die "unexpected executable: $entry" ;;
     esac
 done < <(find "$root" -type f -perm /0111 -printf '%P\n')
@@ -57,10 +57,13 @@ cmp "$here/models/GAZE-LICENSE" "$licenses/GAZE-LICENSE"
 cmp "$here/models/APACHE-2.0" "$licenses/APACHE-2.0"
 cmp "$here/THIRD-PARTY-RUST" "$licenses/THIRD-PARTY-RUST"
 [[ -s $share/config && -s $share/plugin/Settings.qml && -s $share/plugin/manifest.json ]]
-for pam in omafaze-lock polkit-1.auth sddm.auth sudo.auth; do
+for pam in omafaze-lock polkit-1.auth sddm.auth omarchy-login.auth sudo.auth; do
     [[ -s $share/pam/$pam ]] || die "missing PAM template: $pam"
 done
 [[ -s $usr/share/sddm/themes/omafaze/Main.qml && -s $usr/share/icons/hicolor/scalable/apps/omafaze.svg ]]
+[[ -x $share/greetd/greeter && -s $share/greetd/greeter.lua && -s $share/greetd/ui/greeter.qml ]]
+bash -n "$share/greetd/greeter"
+grep -Fq 'quickshell --path /usr/share/omafaze/greetd/ui/greeter.qml' "$share/greetd/greeter.lua"
 [[ -x $share/hooks/post-update ]]
 sh -n "$share/hooks/post-update"
 grep -Fxq 'exec /usr/bin/omafaze doctor --after-update' "$share/hooks/post-update"

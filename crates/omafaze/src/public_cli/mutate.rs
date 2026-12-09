@@ -10,7 +10,8 @@ use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 
 use super::{
-    CONFIG, PLACES, appearances, engine, login_supported, on, prefix, sddm_drop_ins, status_user,
+    CONFIG, PLACES, appearances, engine, greetd_in_use, login_supported, on, prefix, sddm_drop_ins,
+    status_user,
 };
 
 pub(super) const LOGIN_DROP_IN: &str = "/etc/sddm.conf.d/20-omafaze.conf";
@@ -46,8 +47,12 @@ fn apply(command: &str, args: &[OsString]) -> Result<u8, String> {
                 return Ok(code);
             }
             let config = fs::read_to_string(CONFIG).unwrap_or_default();
-            if login_supported() && on(&config, "login") && !Path::new(LOGIN_DROP_IN).is_file() {
-                select_theme()?;
+            if login_supported() && on(&config, "login") {
+                if greetd_in_use() {
+                    super::lifecycle::root::set_greetd_login(true)?;
+                } else if !Path::new(LOGIN_DROP_IN).is_file() {
+                    select_theme()?;
+                }
             }
         }
         "rename" => {
@@ -168,7 +173,23 @@ fn toggle(enable: bool, args: &[OsString]) -> Result<(), String> {
         };
         for &place in places {
             if place == "login" && enable && !login_supported() {
-                println!("Omafaze for login: not available (SDDM is not the login manager)");
+                println!("Omafaze for login: not available (no supported login manager)");
+                continue;
+            }
+            if place == "login" && greetd_in_use() {
+                if !enable {
+                    // Turn the setting off before removing the integration so
+                    // greetd's boot-time repair leaves it alone.
+                    write_setting(place, value)?;
+                }
+                super::lifecycle::root::set_greetd_login(enable)?;
+                if enable {
+                    write_setting(place, value)?;
+                    if appearances(&engine(), &status_user()?).is_empty() {
+                        println!("  (the login screen starts scanning after: omafaze enroll)");
+                    }
+                }
+                println!("Omafaze for {place}: {value}");
                 continue;
             }
             write_setting(place, value)?;

@@ -95,6 +95,9 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         "setup" | "_setup-root" | "uninstall" | "_teardown" => {
             return Some(lifecycle::run(&command, &args[1..]));
         }
+        "_greetd-prepare" => {
+            return Some(lifecycle::run(&command, &args[1..]));
+        }
         "plugin-build" => return None,
         _ => {
             eprintln!("{USAGE}");
@@ -252,14 +255,33 @@ fn sddm_in_use() -> bool {
         .is_ok_and(|p| p.file_name().is_some_and(|name| name == "sddm.service"))
 }
 
+fn greetd_in_use() -> bool {
+    fs::canonicalize("/etc/systemd/system/display-manager.service")
+        .is_ok_and(|p| p.file_name().is_some_and(|name| name == "greetd.service"))
+}
+
 fn sddm_set_up() -> bool {
     Path::new("/usr/share/sddm/themes/omafaze/Main.qml").is_file()
         && fs::read_to_string("/etc/pam.d/sddm").is_ok_and(|pam| pam.contains("omafaze-pam"))
 }
 
+fn greetd_set_up() -> bool {
+    Path::new("/usr/share/omafaze/greetd/ui/greeter.qml").is_file()
+        && Path::new("/etc/systemd/system/greetd.service.d/10-omafaze.conf").is_file()
+        && fs::read_to_string("/etc/pam.d/omarchy-login")
+            .is_ok_and(|pam| pam.contains("omafaze-pam"))
+        && fs::read_to_string("/etc/greetd/config.toml")
+            .is_ok_and(|config| config.contains("/usr/share/omafaze/greetd/greeter"))
+}
+
 fn login_supported() -> bool {
-    // Omarchy 4.6 moves to greetd: an SDDM setup then stays behind, unused.
-    sddm_in_use() && sddm_set_up()
+    // greetd is supported by this build; setup installs its PAM and greeter
+    // integration. An SDDM setup is only offered while SDDM is the manager.
+    greetd_in_use() || (sddm_in_use() && sddm_set_up())
+}
+
+pub(super) fn login_manager_available() -> bool {
+    greetd_in_use() || sddm_in_use()
 }
 
 fn sddm_drop_ins() -> Vec<PathBuf> {
@@ -275,6 +297,34 @@ fn sddm_drop_ins() -> Vec<PathBuf> {
 }
 
 fn autologin() -> bool {
+    if greetd_in_use() {
+        return greetd_autologin();
+    }
+    sddm_autologin()
+}
+
+fn greetd_autologin() -> bool {
+    let Ok(text) = fs::read_to_string("/etc/greetd/config.toml") else {
+        return false;
+    };
+    let mut section = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '[' | ']'))
+                .eq("initial_session".chars());
+        } else if section
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "user"
+        {
+            return !value.trim().trim_matches('"').is_empty();
+        }
+    }
+    false
+}
+
+fn sddm_autologin() -> bool {
     let mut files = sddm_drop_ins();
     // The legacy helper passes both the glob and the main file to awk; a
     // missing input suppresses the accumulated report.
@@ -354,8 +404,7 @@ fn try_appearances(engine: &Path, user: &str) -> Result<Vec<Appearance>, String>
     if !output.status.success() {
         return Err("cannot read stored faces (check: omafaze doctor)".into());
     }
-    serde_json::from_str(&text(&output))
-        .map_err(|e| format!("invalid stored appearance list: {e}"))
+    serde_json::from_str(&text(&output)).map_err(|e| format!("invalid stored appearance list: {e}"))
 }
 
 fn appearances(engine: &Path, user: &str) -> Vec<Appearance> {
@@ -383,7 +432,12 @@ fn format_list(user: &str, rows: &[Appearance], max: u8) -> String {
     if rows.is_empty() {
         return format!("No faces enrolled for {user}. Run: omafaze enroll\n");
     }
-    let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(12).max(12);
+    let width = rows
+        .iter()
+        .map(|r| r.name.len())
+        .max()
+        .unwrap_or(12)
+        .max(12);
     let mut out = format!("Enrolled faces for {user} ({}/{max}):\n", rows.len());
     for (i, row) in rows.iter().enumerate() {
         let kind = if row.kind.is_empty() {
@@ -391,7 +445,11 @@ fn format_list(user: &str, rows: &[Appearance], max: u8) -> String {
         } else {
             row.kind.to_ascii_uppercase()
         };
-        let unit = if row.samples == 1 { "sample" } else { "samples" };
+        let unit = if row.samples == 1 {
+            "sample"
+        } else {
+            "samples"
+        };
         let created = row.created.replacen('T', " ", 1);
         out.push_str(&format!(
             "  {}  {:<width$}  {:<3}  {:>2} {unit:<7}  {created}\n",
@@ -412,9 +470,8 @@ fn list(args: &[OsString]) -> CliResult {
     };
     let user = status_user()?;
     let engine = engine();
-    let installed =
-        accessat(CWD, &engine, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
-            && fs::read_to_string(CONFIG).is_ok();
+    let installed = accessat(CWD, &engine, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+        && fs::read_to_string(CONFIG).is_ok();
     if !installed {
         return Err("not installed".into());
     }
@@ -561,7 +618,7 @@ fn status(json: bool) -> CliResult {
         }
         for place in PLACES {
             let word = if place == "login" && !login_supported {
-                "not available (SDDM is not the login manager)"
+                "not available (no supported login manager)"
             } else if on(&config, place) {
                 "on"
             } else {
@@ -570,7 +627,9 @@ fn status(json: bool) -> CliResult {
             println!("  {place:<12} {word}");
         }
         if login_supported && autologin {
-            println!("  (SDDM signs you in automatically, so the login screen does not show)");
+            println!(
+                "  (the login manager signs you in automatically, so the login screen does not show)"
+            );
         }
         let ask = if confirm {
             "on (sudo and system prompts wait for Enter or a click)"

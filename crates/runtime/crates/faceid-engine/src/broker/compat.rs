@@ -34,7 +34,7 @@ fn request(line: &str) -> std::result::Result<PublicRequest, &'static str> {
         ["RESET"] => Ok(PublicRequest::Reset),
         ["META", user] if valid_user(user) => Ok(PublicRequest::Metadata((*user).into())),
         ["VERIFY", user, service] if valid_user(user) => match *service {
-            "omafaze-lock" | "sddm" | "sudo" | "polkit-1" | "omafaze-test" => {
+            "omafaze-lock" | "sddm" | "omarchy-login" | "sudo" | "polkit-1" | "omafaze-test" => {
                 Ok(PublicRequest::Verify {
                     user: (*user).into(),
                     service: (*service).into(),
@@ -126,7 +126,7 @@ pub(super) fn serve() -> Result<i32> {
 }
 
 fn privileged(service: &str) -> bool {
-    matches!(service, "sudo" | "polkit-1" | "sddm")
+    matches!(service, "sudo" | "polkit-1" | "sddm" | "omarchy-login")
 }
 
 fn verify_peer(
@@ -419,7 +419,7 @@ impl ClientChannel {
 pub(super) fn publish_status(service: &str, state: &str) {
     let service = match service {
         "omafaze-lock" => "lock",
-        "sddm" => "login",
+        "sddm" | "omarchy-login" => "login",
         "polkit-1" => "polkit",
         "omafaze-test" => "test",
         "sudo" => "sudo",
@@ -460,7 +460,7 @@ mod tests {
                 ..
             })
         ));
-        for service in ["omafaze-lock", "sddm", "sudo", "polkit-1"] {
+        for service in ["omafaze-lock", "sddm", "omarchy-login", "sudo", "polkit-1"] {
             assert!(matches!(
                 request(&format!("VERIFY root {service}")),
                 Ok(PublicRequest::Verify {

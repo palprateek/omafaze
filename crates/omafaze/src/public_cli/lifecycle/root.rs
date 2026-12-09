@@ -12,7 +12,9 @@ use rustix::process::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 
 use super::mutate::{LOGIN_DROP_IN, replace_key, theme_configuration};
-use crate::public_cli::{CONFIG, engine, native_engine, on, prefix, sddm_in_use, status_user};
+use crate::public_cli::{
+    CONFIG, engine, greetd_in_use, native_engine, on, prefix, sddm_in_use, status_user,
+};
 
 const STATE: &str = "/var/lib/omafaze";
 const LEDGER: &str = "/var/lib/omafaze/rust-install";
@@ -22,11 +24,15 @@ const PAM_LOCK: &str = "/etc/pam.d/omafaze-lock";
 const VENDOR_POLKIT: &str = "/usr/lib/pam.d/polkit-1";
 const SYSUSERS: &str = "/usr/lib/sysusers.d/omafaze.conf";
 const TMPFILES: &str = "/usr/lib/tmpfiles.d/omafaze.conf";
+const GREETD_CONFIG: &str = "/etc/greetd/config.toml";
+const GREETD_DROP_IN: &str = "/etc/systemd/system/greetd.service.d/10-omafaze.conf";
+const GREETD_STOCK_GREETER: &str = "/usr/share/omarchy/default/splash/greeter";
 const BEGIN: &str = "# BEGIN Omafaze v1\n";
 const END: &str = "# END Omafaze v1\n";
 const LOCK_MARK: &str = "# Managed by Omafaze v1\n";
 const THEME_MARK: &str =
     "# Omafaze login theme (omafaze disable login reverts to Omarchy's theme)\n";
+const DROP_IN_MARK: &str = "# Omafaze: repair face sign-in before greetd starts";
 const UNITS: [&str; 2] = ["omafaze-scan.socket", "omafaze.socket"];
 const SERVICES: [&str; 2] = ["omafaze@*.service", "omafaze-scan@*.service"];
 
@@ -223,6 +229,7 @@ enum Lane {
     Sudo,
     Polkit,
     Sddm,
+    OmarchyLogin,
 }
 
 impl Lane {
@@ -231,6 +238,7 @@ impl Lane {
             Self::Sudo => "/etc/pam.d/sudo",
             Self::Polkit => "/etc/pam.d/polkit-1",
             Self::Sddm => "/etc/pam.d/sddm",
+            Self::OmarchyLogin => "/etc/pam.d/omarchy-login",
         }
     }
 
@@ -239,6 +247,7 @@ impl Lane {
             Self::Sudo => "sudo.auth",
             Self::Polkit => "polkit-1.auth",
             Self::Sddm => "sddm.auth",
+            Self::OmarchyLogin => "omarchy-login.auth",
         }
     }
 
@@ -263,6 +272,11 @@ impl Lane {
                 Some("include" | "substack"),
                 Some("system-login"),
                 Self::Sddm
+            ) | (
+                Some("auth"),
+                Some("include" | "substack"),
+                Some("greetd"),
+                Self::OmarchyLogin
             )
         )
     }
@@ -343,7 +357,125 @@ fn draft(lane: Lane) -> Result<(Option<Snapshot>, Snapshot), String> {
     Ok((before, source.with_text(after)))
 }
 
+/// Which greeter `command =` line `/etc/greetd/config.toml` should name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GreetdChange {
+    OurGreeter,
+    StockGreeter,
+}
+
+impl GreetdChange {
+    fn paths(self) -> (String, String) {
+        let ours = prefix()
+            .join("share/omafaze/greetd/greeter")
+            .to_string_lossy()
+            .into_owned();
+        match self {
+            Self::OurGreeter => (GREETD_STOCK_GREETER.to_string(), ours),
+            Self::StockGreeter => (ours, GREETD_STOCK_GREETER.to_string()),
+        }
+    }
+}
+
+/// Rewrite the `command =` line of greetd's `[default_session]`, keeping the
+/// user argument `omarchy-system-login` wrote. `None` means it already points
+/// where it should. An unrelated command is never overwritten.
+fn greetd_text(text: &str, change: GreetdChange) -> Result<Option<String>, String> {
+    let (from, to) = change.paths();
+    let mut result = String::with_capacity(text.len());
+    let mut section = String::new();
+    let mut section_seen = false;
+    let mut command_seen = false;
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let trimmed = body.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.trim_matches(['[', ']']).trim().to_ascii_lowercase();
+            section_seen |= section == "default_session";
+        } else if section == "default_session"
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == "command"
+        {
+            let Some(start) = value.find('"') else {
+                return Err(format!("{GREETD_CONFIG} has an unquoted login command"));
+            };
+            let rest = &value[start + 1..];
+            let Some(end) = rest.find('"') else {
+                return Err(format!("{GREETD_CONFIG} has an unterminated login command"));
+            };
+            let command = &rest[..end];
+            if command == to || command.starts_with(&format!("{to} ")) {
+                result.push_str(line);
+            } else if command == from || command.starts_with(&format!("{from} ")) {
+                let arguments = &command[from.len()..];
+                let indent = &body[..body.len() - body.trim_start().len()];
+                result.push_str(&format!("{indent}command = \"{to}{arguments}\""));
+                if line.ends_with('\n') {
+                    result.push('\n');
+                }
+                changed = true;
+            } else {
+                return Err(format!(
+                    "{GREETD_CONFIG} does not run Omarchy's login screen; not overwritten"
+                ));
+            }
+            command_seen = true;
+            continue;
+        }
+        result.push_str(line);
+    }
+    if !section_seen {
+        return Err(format!("{GREETD_CONFIG} has no [default_session]"));
+    }
+    if !command_seen {
+        return Err(format!("{GREETD_CONFIG} has no login command"));
+    }
+    Ok(changed.then_some(result))
+}
+
+fn greetd_config(change: GreetdChange) -> Result<(Option<Snapshot>, Snapshot), String> {
+    let before = require(Path::new(GREETD_CONFIG))?;
+    let after = greetd_text(before.text()?, change)?
+        .unwrap_or_else(|| before.text().expect("checked above").to_owned());
+    Ok((Some(before.clone()), before.with_text(after)))
+}
+
+fn greetd_drop_in() -> Snapshot {
+    Snapshot::new(
+        format!(
+            "{DROP_IN_MARK} (omafaze disable login removes this)\n\
+             [Service]\n\
+             ExecStartPre={} _greetd-prepare\n",
+            prefix().join("bin/omafaze").display()
+        ),
+        0o644,
+    )
+}
+
+fn greetd_drop_in_owned() -> Result<Option<Snapshot>, String> {
+    let before = snapshot(Path::new(GREETD_DROP_IN))?;
+    if before
+        .as_ref()
+        .is_some_and(|file| !file.bytes.starts_with(DROP_IN_MARK.as_bytes()))
+    {
+        return Err(format!(
+            "{GREETD_DROP_IN} is not managed by Omafaze; not overwritten"
+        ));
+    }
+    Ok(before)
+}
+
 pub(super) fn acceptable_login() -> Result<(), String> {
+    if greetd_in_use() {
+        draft(Lane::OmarchyLogin)?;
+        require(&prefix().join("share/omafaze/greetd/greeter"))?;
+        require(&prefix().join("share/omafaze/greetd/greeter.lua"))?;
+        require(&prefix().join("share/omafaze/greetd/ui/greeter.qml"))?;
+        let config = require(Path::new(GREETD_CONFIG))?;
+        greetd_text(config.text()?, GreetdChange::OurGreeter)?;
+        return Ok(());
+    }
     draft(Lane::Sddm)?;
     require(Path::new("/usr/share/sddm/themes/omafaze/Main.qml"))?;
     Ok(())
@@ -351,7 +483,12 @@ pub(super) fn acceptable_login() -> Result<(), String> {
 
 pub(super) fn preflight_pam(login: bool) -> Result<(), String> {
     existing_dir(Path::new("/etc/pam.d"))?;
-    for path in ["/etc/pam.d/sudo", "/etc/pam.d/polkit-1", "/etc/pam.d/sddm"] {
+    for path in [
+        "/etc/pam.d/sudo",
+        "/etc/pam.d/polkit-1",
+        "/etc/pam.d/sddm",
+        "/etc/pam.d/omarchy-login",
+    ] {
         if let Some(stack) = snapshot(Path::new(path))?
             && stack.text()?.lines().any(|line| {
                 line.split_ascii_whitespace()
@@ -546,13 +683,27 @@ fn draft_setup(login: bool, webcam: bool) -> Result<(Transaction, String), Strin
     let (before, after) = lock_stack()?;
     tx.add(PAM_LOCK, before, Some(after));
     if login {
-        let (before, after) = draft(Lane::Sddm)?;
-        tx.add(Lane::Sddm.file(), before, Some(after));
-    } else if let Some(before) = snapshot(Path::new(Lane::Sddm.file()))?
-        && before.text()?.contains(BEGIN)
-    {
-        let after = before.with_text(strip(before.text()?, &Lane::Sddm.rendered()?)?);
-        tx.add(Lane::Sddm.file(), Some(before), Some(after));
+        if greetd_in_use() {
+            let (before, after) = draft(Lane::OmarchyLogin)?;
+            tx.add(Lane::OmarchyLogin.file(), before, Some(after));
+            let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+            tx.add(GREETD_CONFIG, before, Some(after));
+            let before = greetd_drop_in_owned()?;
+            tx.add(GREETD_DROP_IN, before, Some(greetd_drop_in()));
+        } else {
+            let (before, after) = draft(Lane::Sddm)?;
+            tx.add(Lane::Sddm.file(), before, Some(after));
+        }
+    }
+    // greetd does not read SDDM's PAM or theme. Leftovers from Omarchy 4.5
+    // are removed as part of the migration, and when login is off on SDDM.
+    if greetd_in_use() || !login {
+        if let Some(before) = snapshot(Path::new(Lane::Sddm.file()))?
+            && before.text()?.contains(BEGIN)
+        {
+            let after = before.with_text(strip(before.text()?, &Lane::Sddm.rendered()?)?);
+            tx.add(Lane::Sddm.file(), Some(before), Some(after));
+        }
         if let Some(before) = owned_theme()? {
             tx.add(LOGIN_DROP_IN, Some(before), None);
         }
@@ -574,7 +725,12 @@ pub(super) fn preview_setup(login: bool, webcam: bool) -> Result<(), String> {
         println!("  {action} {}", change.path.display());
     }
     if !login {
-        println!("  SDDM face login is unsupported on this layout; set login=off.");
+        println!("  Leave login-screen face sign-in off (set login=on to install it).");
+    } else if greetd_in_use() {
+        println!(
+            "  Install greetd face sign-in: PAM, the Omafaze greeter, and its boot-time repair."
+        );
+        println!("  The login screen scans a face and keeps the password field as fallback.");
     } else if on(&settings, "login") {
         println!("  Set {LOGIN_DROP_IN} only if the user already has a Rust enrollment.");
     } else {
@@ -599,8 +755,8 @@ pub(super) fn setup(login: bool, webcam: bool) -> Result<(), String> {
     if !native_engine(&engine()) {
         return Err("setup requires the Rust Omafaze package".into());
     }
-    if login && !sddm_in_use() {
-        return Err("SDDM is not the active display manager".into());
+    if login && !greetd_in_use() && !sddm_in_use() {
+        return Err("no supported login manager is active".into());
     }
     preflight_pam(login)?;
     let _lock = lock()?;
@@ -611,12 +767,17 @@ pub(super) fn setup(login: bool, webcam: bool) -> Result<(), String> {
     // and desktop clients need to traverse this directory to read config.
     fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755))
         .map_err(|e| io_context(config_dir, e))?;
+    if login && greetd_in_use() {
+        safe_dir(Path::new("/etc/greetd"), 0o755)?;
+        safe_dir(Path::new("/etc/systemd/system/greetd.service.d"), 0o755)?;
+    }
     let (mut tx, settings) = draft_setup(login, webcam)?;
     for change in tx.planned.iter().filter(|change| change.before.is_none()) {
         state.config_owned |= change.path == Path::new(CONFIG);
         state.polkit_created |= change.path == Path::new(Lane::Polkit.file());
     }
     if login
+        && !greetd_in_use()
         && on(&settings, "login")
         && status_user()
             .ok()
@@ -679,6 +840,84 @@ fn owned_theme() -> Result<Option<Snapshot>, String> {
     Ok(before)
 }
 
+/// Switch greetd face sign-in on or off outside `omafaze setup`. `enable`
+/// requires an active setup so the PAM helper and broker exist; `disable`
+/// is safe to run on a half-installed system.
+pub(crate) fn set_greetd_login(enable: bool) -> Result<(), String> {
+    let mut tx = Transaction::default();
+    if enable {
+        let (_, state) = read_state()?;
+        if !state.active {
+            return Err("run `omafaze setup` before enabling login".into());
+        }
+        let (before, after) = draft(Lane::OmarchyLogin)?;
+        tx.add(Lane::OmarchyLogin.file(), before, Some(after));
+        let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+        tx.add(GREETD_CONFIG, before, Some(after));
+        let before = greetd_drop_in_owned()?;
+        let after = greetd_drop_in();
+        if before.as_ref() != Some(&after) {
+            if let Some(parent) = Path::new(GREETD_DROP_IN).parent() {
+                safe_dir(parent, 0o755)?;
+            }
+            tx.add(GREETD_DROP_IN, before, Some(after));
+        }
+    } else {
+        if let Some(before) = snapshot(Path::new(Lane::OmarchyLogin.file()))?
+            && before.text()?.contains(BEGIN)
+        {
+            let after = before.with_text(strip(before.text()?, &Lane::OmarchyLogin.rendered()?)?);
+            tx.add(Lane::OmarchyLogin.file(), Some(before), Some(after));
+        }
+        if let Some(before) = snapshot(Path::new(GREETD_CONFIG))?
+            && let Ok(Some(restored)) = greetd_text(before.text()?, GreetdChange::StockGreeter)
+        {
+            tx.add(
+                GREETD_CONFIG,
+                Some(before.clone()),
+                Some(before.with_text(restored)),
+            );
+        }
+        if let Some(before) = snapshot(Path::new(GREETD_DROP_IN))?
+            && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
+        {
+            tx.add(GREETD_DROP_IN, Some(before), None);
+        }
+    }
+    tx.apply()
+}
+
+/// Runs as greetd's `ExecStartPre`: re-apply the login integration if an
+/// Omarchy update replaced a package-owned file. It never blocks the login
+/// screen; a failure here leaves the stock password path working.
+pub(super) fn greetd_prepare() -> Result<(), String> {
+    if !greetd_in_use() {
+        return Ok(());
+    }
+    let (_, state) = read_state()?;
+    if !state.active {
+        return Ok(());
+    }
+    let config = fs::read_to_string(CONFIG).unwrap_or_default();
+    if !on(&config, "login") {
+        return Ok(());
+    }
+    let mut tx = Transaction::default();
+    let (before, after) = draft(Lane::OmarchyLogin)?;
+    tx.add(Lane::OmarchyLogin.file(), before, Some(after));
+    let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+    tx.add(GREETD_CONFIG, before, Some(after));
+    let before = greetd_drop_in_owned()?;
+    let after = greetd_drop_in();
+    if before.as_ref() != Some(&after) {
+        if let Some(parent) = Path::new(GREETD_DROP_IN).parent() {
+            safe_dir(parent, 0o755)?;
+        }
+        tx.add(GREETD_DROP_IN, before, Some(after));
+    }
+    tx.apply()
+}
+
 pub(super) fn teardown(keep: bool) -> Result<(), String> {
     installed_invocation()?;
     match fs::symlink_metadata(LEDGER) {
@@ -697,7 +936,7 @@ pub(super) fn teardown(keep: bool) -> Result<(), String> {
     }
     let mut tx = Transaction::default();
     if state.active {
-        for lane in [Lane::Sudo, Lane::Polkit, Lane::Sddm] {
+        for lane in [Lane::Sudo, Lane::Polkit, Lane::Sddm, Lane::OmarchyLogin] {
             let path = lane.file();
             let Some(before) = snapshot(Path::new(path))? else {
                 continue;
@@ -721,6 +960,20 @@ pub(super) fn teardown(keep: bool) -> Result<(), String> {
         }
         if let Some(before) = owned_theme()? {
             tx.add(LOGIN_DROP_IN, Some(before), None);
+        }
+        if let Some(before) = snapshot(Path::new(GREETD_CONFIG))?
+            && let Ok(Some(restored)) = greetd_text(before.text()?, GreetdChange::StockGreeter)
+        {
+            tx.add(
+                GREETD_CONFIG,
+                Some(before.clone()),
+                Some(before.with_text(restored)),
+            );
+        }
+        if let Some(before) = snapshot(Path::new(GREETD_DROP_IN))?
+            && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
+        {
+            tx.add(GREETD_DROP_IN, Some(before), None);
         }
         state.polkit_created = false;
     }
@@ -798,6 +1051,64 @@ mod tests {
             "# BEGIN Omafaze v1\nauth required pam_unix.so\n",
         ] {
             assert!(populated(Lane::Sudo, stack, FRAGMENT).is_err(), "{stack}");
+        }
+    }
+
+    #[test]
+    fn greetd_login_pam_edit_is_idempotent_and_preserves_stock_bytes() {
+        let stock = "auth      include                     greetd\n\
+                     auth      [success=ignore ignore=ignore default=1]  pam_exec.so quiet quiet_log /bin/sh -c true\n\
+                     account   include                     greetd\n";
+        let installed = populated(Lane::OmarchyLogin, stock, FRAGMENT).unwrap();
+        assert!(installed.contains(&format!("{BEGIN}{FRAGMENT}{END}auth      include")));
+        assert_eq!(
+            populated(Lane::OmarchyLogin, &installed, FRAGMENT).unwrap(),
+            installed
+        );
+        assert_eq!(strip(&installed, FRAGMENT).unwrap(), stock);
+    }
+
+    #[test]
+    fn greetd_config_swaps_only_omarchys_greeter_command() {
+        let (_, ours) = GreetdChange::OurGreeter.paths();
+        let stock = "[terminal]\nvt = 1\n\n[default_session]\n\
+                     command = \"/usr/share/omarchy/default/splash/greeter prateek\"\n\
+                     user = \"greeter\"\n";
+        let swapped = greetd_text(stock, GreetdChange::OurGreeter)
+            .unwrap()
+            .expect("stock config changes");
+        assert!(
+            swapped.contains(&format!("command = \"{ours} prateek\"")),
+            "{swapped}"
+        );
+        assert!(
+            greetd_text(&swapped, GreetdChange::OurGreeter)
+                .unwrap()
+                .is_none()
+        );
+        let restored = greetd_text(&swapped, GreetdChange::StockGreeter)
+            .unwrap()
+            .expect("our greeter changes back");
+        assert_eq!(restored, stock);
+        assert!(
+            greetd_text(stock, GreetdChange::StockGreeter)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn greetd_config_refuses_unrelated_or_incomplete_configs() {
+        for config in [
+            "[default_session]\ncommand = \"/usr/bin/cage greetd\"\n",
+            "[default_session]\ncommand = /usr/bin/greeter\n",
+            "[general]\nservice = \"omarchy-login\"\n",
+            "[default_session]\nuser = \"greeter\"\n",
+        ] {
+            assert!(
+                greetd_text(config, GreetdChange::OurGreeter).is_err(),
+                "{config}"
+            );
         }
     }
 }

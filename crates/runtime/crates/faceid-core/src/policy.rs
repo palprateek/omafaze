@@ -186,6 +186,13 @@ fn seat_gate(
     if !cfg.require_session {
         return Ok(());
     }
+    // greetd runs its greeter under the greetd service, without a logind
+    // session of its own. The service is only reachable from that local
+    // greeter (remote PAM requests are refused above), so there is no user
+    // session to find yet and no seat to borrow.
+    if service == "omarchy-login" {
+        return Ok(());
+    }
     // At SDDM the user's session does not exist yet, so any active local
     // seat session is the proof of presence. Everywhere else the face must
     // belong to the account that owns an active local session.
@@ -875,6 +882,10 @@ mod tests {
         // The login lane is different: SDDM must ask for any local seat
         // because the user's own session does not exist yet.
         assert!(seat_gate("sddm", &cfg, None, &Seats(true)).is_ok());
+        // greetd's greeter has no logind session at all; its PAM service is
+        // still local-only, so it must not be refused for the missing seat.
+        assert!(seat_gate("omarchy-login", &cfg, None, &Seats(false)).is_ok());
+        assert!(seat_gate("omarchy-login", &cfg, None, &Seats(true)).is_ok());
     }
 
     #[test]

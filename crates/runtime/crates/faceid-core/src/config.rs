@@ -360,7 +360,7 @@ impl Config {
     /// Seconds allowed for a scan at a given PAM service.
     pub fn timeout_for(&self, service: &str) -> u32 {
         match service {
-            "sddm" if cfg!(feature = "omafaze-compat") => self.timeout_login_s,
+            "sddm" | "omarchy-login" if cfg!(feature = "omafaze-compat") => self.timeout_login_s,
             "sudo" => self.timeout_sudo_s,
             "polkit-1" => self.timeout_polkit_s,
             _ => self.timeout_lock_s,
@@ -370,7 +370,7 @@ impl Config {
     /// Is face auth enabled for the service that is asking?
     pub fn enabled_for(&self, service: &str) -> bool {
         match service {
-            "sddm" if cfg!(feature = "omafaze-compat") => self.login,
+            "sddm" | "omarchy-login" if cfg!(feature = "omafaze-compat") => self.login,
             "sudo" => self.sudo,
             "polkit-1" => self.polkit,
             _ => self.lock,
@@ -677,8 +677,10 @@ mod tests {
         )
         .unwrap();
         assert!(c.enabled_for("sddm"));
+        assert!(c.enabled_for("omarchy-login"));
         assert!(!c.enabled_for("omafaze-lock"));
         assert_eq!(c.timeout_for("sddm"), 14);
+        assert_eq!(c.timeout_for("omarchy-login"), 14);
         assert_eq!(c.timeout_for("omafaze-lock"), 6);
         assert!(c.needs_confirmation("sudo", true));
         assert!(!c.needs_confirmation("polkit-1", true));

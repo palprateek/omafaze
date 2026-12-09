@@ -10,7 +10,7 @@
 [![Arch x86_64](https://img.shields.io/badge/Arch_Linux-x86__64-1793d1?style=flat-square&logo=archlinux&logoColor=white)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-Look at the screen to unlock, sign in at SDDM, answer `sudo`, or approve a system prompt.
+Look at the screen to unlock, sign in at the login screen, answer `sudo`, or approve a system prompt.
 No Python or OpenCV runtime required — your password keeps working everywhere, always.
 
 [Install](#install) · [How it looks](#how-it-looks) · [Where it is used](#where-it-is-used) · [Performance](#performance) · [How it works](#how-it-works) · [Security](#security-honestly) · [Commands](#commands) · [Troubleshooting](#troubleshooting)
@@ -23,7 +23,7 @@ It looks and moves like the rest of Omarchy: the lock screen and polkit dialog a
 
 ## What you need
 
-- **Omarchy 4 on x86_64 Arch Linux.** Includes verified patch profiles for the **Omarchy 4.0, 4.5, and 4.6** Quickshell layouts. SDDM integration adds login-screen unlock while SDDM is the login manager; Omarchy 4.6's greetd login screen is not supported yet.
+- **Omarchy 4 on x86_64 Arch Linux.** Includes verified patch profiles for the **Omarchy 4.0, 4.5, and 4.6** Quickshell layouts. Login-screen face sign-in works with both Omarchy's greetd login screen (4.6) and its SDDM theme while SDDM is the login manager; setup removes stale SDDM integration when greetd is active.
 - **A camera.** Omafaze automatically prefers a supported infrared (Windows Hello) camera and falls back to a regular RGB webcam with liveness checks (see [Laptops without an IR camera](#laptops-without-an-ir-camera)).
 - **`onnxruntime-cpu` (ONNX Runtime shared library) and 7 pinned models.** OpenCV and Python are **not** runtime dependencies. A TPM 2.0 device is optional for sealing enrolled template keys via `systemd-creds`.
 
@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-13` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-14` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-13
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-14
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -77,7 +77,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-13-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-14-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
@@ -129,7 +129,7 @@ Install the generated `"$package"` archive with `sudo pacman -U "$package"` and 
 | Place | When it scans | Password & notes |
 | --- | --- | --- |
 | **Lock screen** | On activity after locking or waking, or by clicking the mark | Password field stays ready while scanning; recent self-locks wait briefly |
-| **Login (SDDM)** | Automatically when the greeter appears | Press `Enter` in the empty password box to rescan, or type your password |
+| **Login screen** | Automatically when the greeter appears | If the scan misses, the same login attempt shows the password field — type your password there, or press `Enter` empty to scan again. On greetd, a password typed first is answered after the brief camera check. |
 | **`sudo`** | After pressing `Enter` at the Omafaze prompt | Any other key immediately routes to your password without echoing |
 | **System prompts (polkit)** | After clicking the mark or pressing `Enter` | Typing captures directly into the password field, nothing lost |
 
@@ -137,7 +137,7 @@ Disable any surface anytime in Settings or via `omafaze disable <place>`.
 
 ### Ask first
 
-Unlocking a locked screen or SDDM session scans right away. By contrast, `sudo` and system prompts approve privileged changes, so **Omafaze waits up to 30 seconds** (`timeout_choose`) for you to confirm (`Enter` or click) before opening the camera — or switches straight to your password the moment you type anything else.
+Unlocking a locked screen or the login screen scans right away. By contrast, `sudo` and system prompts approve privileged changes, so **Omafaze waits up to 30 seconds** (`timeout_choose`) for you to confirm (`Enter` or click) before opening the camera — or switches straight to your password the moment you type anything else.
 
 `omafaze set confirm off` skips the wait on supported IR setups. On regular webcams, `sudo` and system prompts always ask first.
 
@@ -220,7 +220,7 @@ flowchart LR
 | --- | --- |
 | `omafaze status [--json]` | Show camera status, service readiness, enabled places, and appearances |
 | `omafaze list [--json]` | List stored face appearances, camera lane (`IR`/`RGB`), sample counts, and timestamps |
-| `omafaze setup [--dry-run]` | Preview or apply PAM, systemd, SDDM, and Quickshell integration |
+| `omafaze setup [--dry-run]` | Preview or apply PAM, systemd, login-screen, and Quickshell integration |
 | `omafaze settings` | Open the graphical Omafaze settings window |
 | `omafaze enroll [--name NAME]` | Capture up to 3 appearances (e.g., with/without glasses) |
 | `omafaze test` | Live camera test with similarity scores, eye/gaze state, and liveness diagnostics |
@@ -230,7 +230,7 @@ flowchart LR
 | `omafaze cameras` / `emitter` | List V4L2 cameras or verify whether the IR illuminator pulses |
 | `omafaze doctor` | Run diagnostics |
 | `omafaze update [--check]` | Refresh the shell plugin after a package upgrade and report newer releases (`sync` still works) |
-| `omafaze uninstall [--keep-data]` | Restore stock PAM/SDDM/Omarchy setup (optionally retaining your Rust gallery) |
+| `omafaze uninstall [--keep-data]` | Restore stock PAM/login-screen/Omarchy setup (optionally retaining your Rust gallery) |
 
 ---
 
@@ -250,7 +250,7 @@ flowchart LR
   omarchy plugin enable omarchy.polkit
   omarchy restart shell
   ```
-- **Login screen (SDDM) recovery:** `sudo rm -f /etc/sddm.conf.d/20-omafaze.conf` restores Omarchy's stock greeter theme immediately.
+- **Login screen recovery:** `omafaze disable login` restores Omarchy's stock login screen (greetd greeter or SDDM theme). On SDDM, removing `/etc/sddm.conf.d/20-omafaze.conf` alone also restores the stock theme immediately.
 - **Testing on new hardware?** Help expand camera coverage by [opening a camera report](https://github.com/palprateek/omafaze/issues) with your laptop/camera model and `omafaze cameras` + `omafaze doctor` output.
 
 ## Updates & removal
@@ -274,7 +274,8 @@ flowchart LR
 | `/usr/bin/omafaze` | CLI, setup/rollback manager, and Quickshell plugin builder |
 | `/usr/lib/omafaze/` | `omafaze-engine` (broker/scanner), `omafaze-pam`, and `pam_omafaze.so` |
 | `/usr/share/omafaze/` | Checksummed models, plugin patch assets, PAM templates, and defaults |
-| `/usr/share/sddm/themes/omafaze/` | SDDM greeter assets (`20-omafaze.conf` drop-in when `login=on`) |
+| `/usr/share/sddm/themes/omafaze/` | SDDM greeter assets (`20-omafaze.conf` drop-in when `login=on` and SDDM is the login manager) |
+| `/usr/share/omafaze/greetd/` | greetd greeter for Omarchy 4.6's login screen (wired in by `omafaze setup`; a greetd `ExecStartPre` hook repairs it after Omarchy updates) |
 | `/etc/omafaze/config` | Active key-value configuration |
 | `/var/lib/omafaze/rust/` | Encrypted/root-owned enrolled template storage |
 | `/var/lib/omafaze/rust-install/` | Managed setup state and PAM backups |
@@ -288,7 +289,7 @@ flowchart LR
 | [`crates/omafaze-pam/`](crates/omafaze-pam/) | Deny-only `pam_exec` helper and terminal prompt handler |
 | [`crates/runtime/`](crates/runtime/) | Core workspace: [`faceid-engine`](crates/runtime/crates/faceid-engine/), [`faceid-core`](crates/runtime/crates/faceid-core/), and [`faceid-pam-module`](crates/runtime/crates/faceid-pam-module/) |
 | [`crates/candidate-scanner/`](crates/candidate-scanner/) | Fast verification pipeline & camera integration built on `crates/original-*` |
-| [`integration/`](integration/) | systemd units, PAM templates, polkit policy, desktop entry, and Quickshell/SDDM UI |
+| [`integration/`](integration/) | systemd units, PAM templates, polkit policy, desktop entry, and Quickshell/login-screen UI |
 | [`packaging/`](packaging/) | Offline Arch `PKGBUILD`, model SHA-256 pins, staging, and verification scripts |
 | [`docs/`](docs/) | Benchmark tables, source provenance, and UI screenshots |
 

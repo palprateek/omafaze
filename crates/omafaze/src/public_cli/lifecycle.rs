@@ -1,7 +1,7 @@
 //! Native setup and teardown. The interactive phase owns only the user's
 //! desktop; a fixed-path elevated phase owns the system changes.
 
-mod root;
+pub(super) mod root;
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use super::{
-    captured, config_get, engine, mutate, native_engine, prefix, sddm_in_use, tsv, updates,
+    captured, config_get, engine, login_manager_available, mutate, native_engine, prefix, tsv,
+    updates,
 };
 
 pub(super) fn run(command: &str, args: &[OsString]) -> ExitCode {
@@ -32,6 +33,15 @@ pub(super) fn run(command: &str, args: &[OsString]) -> ExitCode {
             Some(keep) => root::teardown(keep).map(|()| 0),
             None => Err("usage: omafaze _teardown [--keep-data]".into()),
         },
+        "_greetd-prepare" if !is_root => Err("internal command".into()),
+        "_greetd-prepare" => {
+            // ExecStartPre must not block greetd. A failure leaves the stock
+            // password path working and is reported in the journal.
+            if let Err(error) = root::greetd_prepare() {
+                eprintln!("omafaze: greetd preparation: {error}");
+            }
+            Ok(0)
+        }
         "setup" if is_root => Err("run setup as your user; it asks for root itself".into()),
         "setup" => match args {
             [] => setup(false),
@@ -93,12 +103,14 @@ fn setup(dry_run: bool) -> Result<u8, String> {
     {
         return Err("this is for Omarchy 4 (omarchy and omarchy-shell not found)".into());
     }
-    let login = sddm_in_use() && root::acceptable_login().is_ok();
+    let login = login_manager_available() && root::acceptable_login().is_ok();
     root::preflight_pam(login)?;
     if !login {
-        println!("  note: SDDM login is not supported by the current layout");
+        println!("  note: login-screen face sign-in is not available on this layout");
     } else if super::autologin() {
-        println!("  note: SDDM signs you in automatically, so its greeter does not show");
+        println!(
+            "  note: the login manager signs you in automatically, so its greeter does not show"
+        );
     }
     if captured(&engine, &["selftest"]).is_none() {
         return Err(

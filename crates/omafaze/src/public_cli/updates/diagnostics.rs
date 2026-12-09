@@ -12,9 +12,9 @@ use super::{
     wait_live,
 };
 use crate::public_cli::{
-    CONFIG, appearances, autologin, captured, config_get, engine, id_name, locked_out,
-    login_supported, native_engine, on, prefix, sddm_in_use, sddm_set_up, service_active, text,
-    tsv,
+    CONFIG, appearances, autologin, captured, config_get, engine, greetd_in_use, greetd_set_up,
+    id_name, locked_out, login_supported, native_engine, on, prefix, sddm_in_use, sddm_set_up,
+    service_active, text, tsv,
 };
 
 #[derive(Default)]
@@ -339,6 +339,29 @@ fn password_follows_face(stack: &str) -> bool {
         || matches!(unix.as_slice(), [password] if *password > index)
 }
 
+/// greetd's stack reaches the password through `auth include greetd`, not
+/// through a direct `pam_unix.so` line, so the SDDM helper's anchors do not
+/// apply.
+fn password_follows_login(stack: &str) -> bool {
+    let lines: Vec<_> = stack.lines().collect();
+    let Some(index) = lines.iter().position(|line| face_auth(line)) else {
+        return true;
+    };
+    lines.iter().skip(index + 1).any(|line| {
+        let mut words = line
+            .split_ascii_whitespace()
+            .take_while(|word| !word.starts_with('#'));
+        matches!(
+            (words.next(), words.next(), words.next()),
+            (
+                Some("auth"),
+                Some("include" | "substack"),
+                Some("greetd" | "system-auth")
+            ) | (Some("auth"), Some("required"), Some("pam_unix.so"))
+        )
+    })
+}
+
 fn pam_health(report: &mut Report, config: &str) {
     let sudo = fs::read_to_string("/etc/pam.d/sudo").unwrap_or_default();
     let polkit = fs::read_to_string("/etc/pam.d/polkit-1").unwrap_or_default();
@@ -352,15 +375,27 @@ fn pam_health(report: &mut Report, config: &str) {
         "PAM: polkit",
         "PAM: polkit line missing: omafaze setup",
     );
-    if login_supported() {
-        report.ok("PAM: login (sddm)");
-    } else if !sddm_in_use() {
-        if sddm_set_up() {
+    let omarchy = fs::read_to_string("/etc/pam.d/omarchy-login").unwrap_or_default();
+    if greetd_in_use() {
+        if on(config, "login") {
+            report.check(
+                omarchy.lines().any(face_auth),
+                "PAM: login (greetd)",
+                "PAM: login line missing: omafaze setup",
+            );
+        } else {
+            report.ok("PAM: login (greetd) off");
+        }
+        if sddm_set_up() || Path::new("/etc/sddm.conf.d/20-omafaze.conf").is_file() {
             report.warn(
-                "login screen: SDDM is no longer the login manager (Omarchy 4.6 uses greetd); Omafaze does not support that login screen yet",
+                "login screen: stale SDDM face login from Omarchy 4.5 is unused; omafaze setup removes it",
             );
         }
-    } else if on(config, "login") && Path::new("/usr/share/sddm/themes/omafaze/Main.qml").is_file()
+    } else if login_supported() {
+        report.ok("PAM: login (sddm)");
+    } else if sddm_in_use()
+        && on(config, "login")
+        && Path::new("/usr/share/sddm/themes/omafaze/Main.qml").is_file()
     {
         report.bad("PAM: sddm line missing");
     }
@@ -374,9 +409,35 @@ fn pam_health(report: &mut Report, config: &str) {
         "password fallback intact (sudo, polkit)",
         "password lines missing from sudo/polkit PAM",
     );
+    if greetd_in_use() && omarchy.lines().any(face_auth) {
+        report.check(
+            password_follows_login(&omarchy),
+            "password fallback intact (greetd login)",
+            "password fallback missing from greetd's PAM stack",
+        );
+    }
 }
 
 fn login_health(report: &mut Report, config: &str, count: usize) {
+    if greetd_in_use() {
+        if autologin() {
+            report.ok(
+                "login screen skipped by greetd autologin (Omafaze is ready if you turn it off)",
+            );
+        }
+        if on(config, "login") {
+            report.check(
+                greetd_set_up(),
+                "login screen uses Omafaze face sign-in (greetd)",
+                "login is on but greetd face sign-in is not installed: omafaze setup",
+            );
+        } else if greetd_set_up() {
+            report.warn("login screen still has Omafaze face sign-in while login=off: omafaze disable login");
+        } else {
+            report.ok("login screen uses Omarchy's stock greetd greeter (Omafaze login off)");
+        }
+        return;
+    }
     if !login_supported() {
         return;
     }

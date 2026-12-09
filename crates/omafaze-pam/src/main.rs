@@ -27,7 +27,7 @@ const CHOOSE_TIME: Duration = Duration::from_secs(125);
 const HARD_TIME: Duration = Duration::from_secs(210);
 const MAX_LINE: usize = 511;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Lock,
     Polkit,
@@ -40,7 +40,7 @@ impl Lane {
         match (service, consented) {
             ("omafaze-lock", false) => Some(Self::Lock),
             ("polkit-1", false) => Some(Self::Polkit),
-            ("sddm", false) => Some(Self::Login),
+            ("sddm" | "omarchy-login", false) => Some(Self::Login),
             ("sudo", true) => Some(Self::SudoConsent),
             // Never authenticate a test or a sudo lane without the
             // conversation module's explicit opt-in.
@@ -327,6 +327,13 @@ mod tests {
         assert!(Lane::parse("omafaze-test", false).is_none());
         assert!(Lane::parse("sudo", false).is_none());
         assert!(Lane::parse("sudo", true).is_some());
+    }
+
+    #[test]
+    fn both_login_screens_are_the_login_lane() {
+        assert_eq!(Lane::parse("sddm", false), Some(Lane::Login));
+        assert_eq!(Lane::parse("omarchy-login", false), Some(Lane::Login));
+        assert_eq!(Lane::parse("omarchy-login", true), None);
     }
 
     #[test]
