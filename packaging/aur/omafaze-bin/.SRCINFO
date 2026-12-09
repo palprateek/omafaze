@@ -31,6 +31,6 @@ pkgbase = omafaze-bin
 	options = !strip
 	options = !debug
 	source = https://github.com/palprateek/omafaze/releases/download/v0.1.0-14/omafaze-0.1.0-14-x86_64.pkg.tar.zst
-	sha256sums = 41a9b31cf8b68538a11845f3ac3d8a3a155a22e080e15772aac15908b5aa6ae1
+	sha256sums = 58b9e27f8603ccfae61ea82605dc45ca430c651eb4e4b7f58dd01daa1dfdae5a
 
 pkgname = omafaze-bin
