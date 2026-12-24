@@ -23,9 +23,8 @@ enum Patch {
     Alternatives(Vec<(String, String)>),
 }
 
-const OWN_FILES: [&str; 7] = [
+const OWN_FILES: [&str; 6] = [
     "manifest.json",
-    "BarWidget.qml",
     "FaceGlyph.qml",
     "Settings.qml",
     "EnrollRing.qml",

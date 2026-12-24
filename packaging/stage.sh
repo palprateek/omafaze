@@ -68,6 +68,7 @@ done
 
 install -Dm0644 "$system/config" "$share/config"
 install -Dm0644 "$assets"/plugin/*.qml "$assets/plugin/manifest.json" -t "$share/plugin"
+install -Dm0644 "$assets"/bar-widget/*.qml "$assets/bar-widget/manifest.json" "$assets/plugin/FaceGlyph.qml" -t "$share/bar-widget"
 install -Dm0644 "$repo/integration"/pam/* -t "$share/pam"
 install -Dm0644 "$repo/integration/libcamera/libcamera-addon.cpp" \
     "$repo/integration/libcamera/Makefile" \

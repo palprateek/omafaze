@@ -2,17 +2,15 @@
   "schemaVersion": 1,
   "id": "io.github.palprateek.omafaze",
   "name": "Omafaze",
-  "version": "0.1.0-17",
+  "version": "0.1.0-18",
   "author": "Prateek, based on omaFace by L0adn9",
   "description": "Face authentication for Omarchy's lock screen, login, sudo, and system prompts, with attention checks and password fallback.",
   "kinds": [
-    "service",
-    "bar-widget"
+    "service"
   ],
   "keepLoaded": true,
   "entryPoints": {
-    "service": "Service.qml",
-    "barWidget": "BarWidget.qml"
+    "service": "Service.qml"
   },
   "omarchy": {
     "clonedFrom": "omarchy.lock"

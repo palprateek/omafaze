@@ -21,6 +21,7 @@ use serde_json::Value;
 use super::{CONFIG, CliResult, captured, config_get, on, prefix, text};
 
 const PLUGIN_ID: &str = "io.github.palprateek.omafaze";
+const BAR_PLUGIN_ID: &str = "io.github.palprateek.omafaze.bar";
 const STOCK_LOCK: &str = "omarchy.lock";
 const STOCK_POLKIT: &str = "omarchy.polkit";
 const RELEASES_URL: &str = "https://github.com/palprateek/omafaze/releases/latest";
@@ -552,10 +553,16 @@ pub(super) fn restore_stock() -> Result<(), String> {
             "stock lock screen is not answering; the desktop was not fully handed back".into(),
         );
     }
+    let _ = omarchy(&["plugin", "disable", BAR_PLUGIN_ID]);
     Ok(())
 }
 
 pub(super) fn archive() -> Result<(), String> {
+    let layout = Layout::current()?;
+    let bar_dir = layout.config_dir.join("plugins").join(BAR_PLUGIN_ID);
+    if matches!(fs::symlink_metadata(&bar_dir), Ok(meta) if meta.is_dir()) {
+        let _ = fs::remove_dir_all(&bar_dir);
+    }
     let layout = Layout::current()?;
     match fs::symlink_metadata(&layout.installed) {
         Ok(meta) if meta.is_dir() => {
@@ -607,6 +614,64 @@ fn build_candidate(layout: &Layout, candidate: &Path) -> CliResult {
         return Err("the built plugin failed Omarchy's manifest validation".into());
     }
     Ok(true)
+}
+
+fn sync_bar_widget(layout: &Layout) {
+    let src = prefix().join("share/omafaze/bar-widget");
+    if !src.is_dir() {
+        return;
+    }
+    let dst = layout.config_dir.join("plugins").join(BAR_PLUGIN_ID);
+    let prefix_str = prefix().to_string_lossy();
+    let files = ["manifest.json", "BarWidget.qml", "FaceGlyph.qml"];
+    let stage = match tempfile::Builder::new()
+        .prefix(".omafaze-bar.")
+        .tempdir_in(&layout.config_dir)
+    {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("omafaze: could not stage optional bar widget: {err}");
+            return;
+        }
+    };
+    let candidate = stage.path().join("bar-widget");
+    if fs::create_dir_all(&candidate).is_err() {
+        return;
+    }
+    for name in files {
+        let Ok(raw) = fs::read_to_string(src.join(name)) else {
+            return;
+        };
+        let rendered = raw.replace("@PREFIX@", &prefix_str);
+        if fs::write(candidate.join(name), rendered).is_err() {
+            return;
+        }
+    }
+    if !Command::new("timeout")
+        .args(["10", "omarchy", "plugin", "validate"])
+        .arg(&candidate)
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        eprintln!("omafaze: optional bar widget failed validation; skipping");
+        return;
+    }
+    let existed = matches!(fs::symlink_metadata(&dst), Ok(meta) if meta.is_dir());
+    if existed && same_tree(&candidate, &dst).unwrap_or(false) {
+        return;
+    }
+    let _ = fs::create_dir_all(layout.config_dir.join("plugins"));
+    let result = if existed {
+        exchange(&candidate, &dst)
+    } else {
+        renameat_with(CWD, &candidate, CWD, &dst, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    };
+    if let Err(err) = result {
+        eprintln!("omafaze: could not install optional bar widget: {err}");
+    } else {
+        quietly("timeout", &["5", "omarchy-shell", "shell", "rescanPlugins"]);
+    }
 }
 
 fn publish(layout: &Layout, setup: bool) -> CliResult {
@@ -678,9 +743,11 @@ fn publish(layout: &Layout, setup: bool) -> CliResult {
     }
 
     if !replaced && !handover && plugin_live() {
+        sync_bar_widget(layout);
         println!("Omafaze plugin is live.");
         return Ok(true);
     }
+    sync_bar_widget(layout);
     println!("Restarting the shell to load it…");
     let restarted = omarchy(&["restart", "shell"]);
     // A refused restart (for example, while the session is locked) may
