@@ -2,9 +2,9 @@
 
 pkgname=omafaze-bin
 pkgver=0.1.0
-pkgrel=15
+pkgrel=16
 pkgdesc='Native Rust face unlock for Omarchy, with password fallback (prebuilt binary)'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/palprateek/omafaze'
 license=('MIT' 'Apache-2.0' 'BSD-3-Clause' 'ISC' 'Unicode-3.0' 'Zlib')
 depends=('glibc' 'gcc-libs' 'onnxruntime-cpu' 'pam' 'polkit' 'sh' 'systemd' 'systemd-libs')
@@ -12,14 +12,16 @@ provides=('omafaze')
 conflicts=('omafaze' 'omaface' 'omaface-rust')
 optdepends=('greetd: login screen integration (Omarchy 4.6)'
             'sddm: login screen integration (older Omarchy)'
+            'libcamera: optional add-on for cameras only libcamera can read (Surface Pro 4-6, Book, Go)'
+            'libcamera-ipa: picture tuning for cameras read through libcamera'
             'tpm2-tss: TPM-backed gallery sealing'
             'linux-enable-ir-emitter: for hardware that requires a separate emitter setup')
 options=('!strip' '!debug')
 install=omafaze.install
-_archive="omafaze-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst"
+_archive="omafaze-${pkgver}-${pkgrel}-${CARCH}.pkg.tar.zst"
 noextract=("$_archive")
-source=("$url/releases/download/v${pkgver}-${pkgrel}/$_archive")
-sha256sums=('318aa4aa5d4b82c6e7459441f96e5bcfa91863aa65fbd1f7cb99643cb0b59aaa')
+source_x86_64=("$url/releases/download/v${pkgver}-${pkgrel}/omafaze-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst")
+sha256sums_x86_64=('318aa4aa5d4b82c6e7459441f96e5bcfa91863aa65fbd1f7cb99643cb0b59aaa')
 
 package() {
     bsdtar --no-same-owner -xf "${srcdir}/$_archive" -C "$pkgdir" usr

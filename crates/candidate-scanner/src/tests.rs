@@ -275,7 +275,7 @@ fn fresh(lane: Camera) -> Capture {
     embedding[0] = 1.0;
     let mut tick = 0;
     let mut add = |yaw, pitch| {
-        tick += 1;
+        tick += 100;
         enrollment
             .observe(
                 Duration::from_millis(tick),
@@ -293,7 +293,7 @@ fn fresh(lane: Camera) -> Capture {
             )
             .unwrap();
     };
-    for _ in 0..6 {
+    for _ in 0..7 {
         add(0.0, 0.5);
     }
     for i in 0..24 {

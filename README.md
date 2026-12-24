@@ -23,9 +23,9 @@ It looks and moves like the rest of Omarchy: the lock screen and polkit dialog a
 
 ## What you need
 
-- **Omarchy 4 on x86_64 Arch Linux.** Includes verified patch profiles for the **Omarchy 4.0, 4.5, and 4.6** Quickshell layouts. Login-screen face sign-in works with both Omarchy's greetd login screen (4.6) and its SDDM theme while SDDM is the login manager; setup removes stale SDDM integration when greetd is active.
-- **A camera.** Omafaze automatically prefers a supported infrared (Windows Hello) camera and falls back to a regular RGB webcam with liveness checks (see [Laptops without an IR camera](#laptops-without-an-ir-camera)).
-- **`onnxruntime-cpu` (ONNX Runtime shared library) and 7 pinned models.** OpenCV and Python are **not** runtime dependencies. A TPM 2.0 device is optional for sealing enrolled template keys via `systemd-creds`.
+- **Omarchy 4 on Arch Linux (`x86_64` source & binary; `aarch64` source builds).** Includes verified patch profiles for the **Omarchy 4.0, 4.5, and 4.6** Quickshell layouts, with a slim top-center polkit island on 4.6 and an optional bar widget (`omarchy bar put io.github.palprateek.omafaze --section right`). Login-screen face sign-in works with both Omarchy's greetd login screen (4.6, via a non-invasive systemd drop-in + `/run/omafaze/greetd.toml` leaving `/etc/greetd/config.toml` untouched) and its SDDM theme while SDDM is the login manager; setup removes stale SDDM integration when greetd is active.
+- **A camera.** Omafaze automatically prefers a supported infrared (Windows Hello) camera (including Snapdragon `qcom-camss` IR pipelines), falls back to a regular RGB webcam with liveness checks (see [Laptops without an IR camera](#laptops-without-an-ir-camera)), and supports cameras only `libcamera` can read (Surface Pro 4–6, Book, Go) via an optional dynamically loaded add-on.
+- **`onnxruntime-cpu` (ONNX Runtime shared library) and 7 pinned models.** OpenCV and Python are **not** runtime dependencies. `libcamera` and `libcamera-ipa` are optional (only needed for raw ISP cameras). A TPM 2.0 device is optional for sealing enrolled template keys via `systemd-creds`.
 
 ---
 
@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-15` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-16` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-15
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-16
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-16-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-16-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-16-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-16-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-16-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-16-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -77,7 +77,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-16-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
@@ -129,7 +129,7 @@ Install the generated `"$package"` archive with `sudo pacman -U "$package"` and 
 | Place | When it scans | Password & notes |
 | --- | --- | --- |
 | **Lock screen** | On activity after locking or waking, or by clicking the mark | Password field stays ready while scanning; recent self-locks wait briefly |
-| **Login screen** | Automatically when the greeter appears | If the scan misses, the same login attempt shows the password field — type your password there, or press `Enter` empty to scan again. On greetd, a password typed first is answered after the brief camera check. |
+| **Login screen** | Automatically when the greeter appears | On `greetd` (Omarchy 4.6), typing cancels the active face scan immediately over a private `SO_PEERCRED`-verified socket (`omafaze-login.sock`) and falls straight through to `pam_unix`. Optional separate PAM-backed PIN fallback (`greetd_pin=on`, see [`integration/pam/omafaze-pin.example`](integration/pam/omafaze-pin.example)). On SDDM, misses show the password field and empty `Enter` rescans. |
 | **`sudo`** | After pressing `Enter` at the Omafaze prompt | Any other key immediately routes to your password without echoing |
 | **System prompts (polkit)** | After clicking the mark or pressing `Enter` | Typing captures directly into the password field, nothing lost |
 
@@ -140,6 +140,10 @@ Disable any surface anytime in Settings or via `omafaze disable <place>`.
 Unlocking a locked screen or the login screen scans right away. By contrast, `sudo` and system prompts approve privileged changes, so **Omafaze waits up to 30 seconds** (`timeout_choose`) for you to confirm (`Enter` or click) before opening the camera — or switches straight to your password the moment you type anything else.
 
 `omafaze set confirm off` skips the wait on supported IR setups. On regular webcams, `sudo` and system prompts always ask first.
+
+### Password reminder
+
+Using only your face makes it easy to forget your password. By default, **every 7 days** (`password_every=7`, max `90`, `0` disables) Omafaze steps aside once so you type your password on the lock screen (resetting the timer on `RESET`, never on face unlock). Configure it in Settings (`Off / 3d / 7d / 14d / 30d`) or with `omafaze set password_every 14`.
 
 ### Require attention
 
@@ -161,7 +165,9 @@ No Windows Hello IR sensor? Omafaze uses your regular webcam across all four sur
 
 For maximum security on a webcam, enable randomized active **Head turns** (`omafaze set head_turns on`) so prerecorded video cannot anticipate the prompt, or restrict face unlock strictly to IR hardware with `omafaze set rgb_fallback off`. Webcam and IR galleries are stored separately.
 
-Some grainy IR cameras clip the face to white and ignore their metering controls, so enrollment stalls ("Hold still") with detection confidence below the gate. **Improve noisy cameras** (`omafaze set ir_enhance on`, Settings) steadies each lit frame by averaging it with the previous one and adds local contrast before matching; thresholds, attention and liveness are unchanged. Re-enroll with it on if matching stays weak.
+Some grainy IR cameras clip the face to white and ignore their metering controls, so enrollment stalls ("Hold still") with detection confidence below the gate. **Improve noisy cameras** (`omafaze set ir_enhance on`, Settings) steadies each lit frame by averaging it with the previous one and adds local contrast before matching; thresholds, attention and liveness are unchanged. It remains **opt-in (`off` by default)**: our [benchmark](docs/ir-enhance-benchmark.md) across 40 identities (10,920 impostor pairs per condition) showed it rescues blown-out detections past the `0.88` gate (`245 → 266/280`), but raises impostor cosine similarity by `+0.04` to `+0.056` and degrades grainy-noise EER (`3.32% → 9.60%`). Leave it off on clean or grainy sensors.
+
+Cameras mounted sideways or upside down (such as on vertical monitors) can be rotated with `omafaze set rotate 90` (`0|90|180|270`, also in Settings). Cameras only `libcamera` can read (Surface Pro 4–6, Book, Go) use the optional dynamically loaded add-on under `/usr/lib/omafaze/libomafaze_libcamera.so` (`device=libcamera` or `libcamera:front|back|external|ir`; back cameras are never selected automatically), and Snapdragon `qcom-camss` IR pipelines use `device=camss` (or auto-fallback after UVC IR). Media/dma-heap permissions are granted only to `omafaze-scan@.service` via a conditional drop-in (`50-camera.conf`), leaving the root broker unchanged.
 
 ---
 
@@ -228,7 +234,9 @@ flowchart LR
 | `omafaze test` | Live camera test with similarity scores, eye/gaze state, and liveness diagnostics |
 | `omafaze rename <N> <name>` / `remove <N\|all>` | Manage enrolled appearances |
 | `omafaze enable\|disable <place\|all>` | Toggle `lock`, `login`, `sudo`, or `polkit` |
-| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `ir_enhance`, `rgb_fallback`, `update_check`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
+| `omafaze set <key> <value>` | Configure `attention`, `confirm`, `head_turns`, `ir_enhance`, `rgb_fallback`, `update_check`, `rotate`, `password_every`, `emitter`, `greetd_pin`, `greetd_pin_service`, `threshold`, `threshold_rgb`, `match_frames`, `device`, and timeouts |
+| `omafaze apply <rev> <k=v...>` | Atomically apply multiple validated settings if the config revision matches |
+| `omafaze pin-ready` | Exit `0` when opt-in `greetd` PIN PAM backend is enabled and configured |
 | `omafaze cameras` / `emitter` | List V4L2 cameras or verify whether the IR illuminator pulses |
 | `omafaze doctor` | Run diagnostics |
 | `omafaze update [--check]` | Refresh the shell plugin after a package upgrade and report newer releases (`sync` still works) |
@@ -239,10 +247,10 @@ flowchart LR
 ## Troubleshooting
 
 - **Wrong camera or none detected:** Run `omafaze cameras` and pin a node explicitly via `omafaze set device /dev/videoN` (or a stable `/dev/v4l/by-id/...` path).
-- **IR camera never sees your face:** Run `omafaze emitter`. Many Dell, Lenovo, and HP IR cameras keep the emitter off until initialized:
+- **IR camera never sees your face:** Run `omafaze emitter`. Omafaze automatically wakes Windows Hello cameras whose Microsoft extension-unit IR light starts off on open (opt out with `omafaze set emitter off`). Note that `emitter` reports steady ambient brightness as `steady-ambient` (unverified) rather than passing blindly in daylight. For other laptops needing `linux-enable-ir-emitter`:
   ```sh
   omarchy pkg aur add linux-enable-ir-emitter
-  sudo linux-enable-ir-emitter configure
+  sudo XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}" QT_QPA_PLATFORM=wayland linux-enable-ir-emitter configure
   ```
 - **Recognized in `test` but fails to unlock:** `omafaze test` prints per-frame scores and attention status. Re-enroll in your usual seating angle, or test with `omafaze set attention off` if glasses glare hides your pupils.
 - **Lock screen plugin recovery (works from TTY `Ctrl+Alt+F3`):**
@@ -277,7 +285,7 @@ flowchart LR
 | `/usr/lib/omafaze/` | `omafaze-engine` (broker/scanner), `omafaze-pam`, and `pam_omafaze.so` |
 | `/usr/share/omafaze/` | Checksummed models, plugin patch assets, PAM templates, and defaults |
 | `/usr/share/sddm/themes/omafaze/` | SDDM greeter assets (`20-omafaze.conf` drop-in when `login=on` and SDDM is the login manager) |
-| `/usr/share/omafaze/greetd/` | greetd greeter for Omarchy 4.6's login screen (wired in by `omafaze setup`; a greetd `ExecStartPre` hook repairs it after Omarchy updates) |
+| `/usr/share/omafaze/greetd/` | greetd greeter for Omarchy 4.6's login screen (wired in via `greetd.service.d/50-omafaze.conf` + `/run/omafaze/greetd.toml`, leaving `/etc/greetd/config.toml` untouched) |
 | `/etc/omafaze/config` | Active key-value configuration |
 | `/var/lib/omafaze/rust/` | Encrypted/root-owned enrolled template storage |
 | `/var/lib/omafaze/rust-install/` | Managed setup state and PAM backups |
@@ -293,7 +301,7 @@ flowchart LR
 | [`crates/candidate-scanner/`](crates/candidate-scanner/) | Fast verification pipeline & camera integration built on `crates/original-*` |
 | [`integration/`](integration/) | systemd units, PAM templates, polkit policy, desktop entry, and Quickshell/login-screen UI |
 | [`packaging/`](packaging/) | Offline Arch `PKGBUILD`, model SHA-256 pins, staging, and verification scripts |
-| [`docs/`](docs/) | Benchmark tables, source provenance, and UI screenshots |
+| [`docs/`](docs/) | Benchmark tables ([`ir-enhance-benchmark.md`](docs/ir-enhance-benchmark.md), [`performance.md`](docs/performance.md)), source provenance, and UI screenshots |
 
 ## Credits
 

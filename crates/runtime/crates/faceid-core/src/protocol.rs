@@ -70,6 +70,13 @@ pub enum Status {
         width: u32,
         attention: String,
         live: i32,
+        streak: u8,
+        needed: u8,
+        min_width: u32,
+        threshold: i32,
+        edge: bool,
+        crowd: bool,
+        held: bool,
     },
     /// Real-class probability from the RGB anti-spoofing model, * 1000.
     /// Diagnostic: a low value also emits `STATUS liveness pad`.
@@ -148,8 +155,20 @@ impl Status {
                 width,
                 attention,
                 live,
+                streak,
+                needed,
+                min_width,
+                threshold,
+                edge,
+                crowd,
+                held,
             } => {
-                format!("STATUS diagnostic-score {score} {width} {attention} {live}")
+                format!(
+                    "STATUS diagnostic-score {score} {width} {attention} {live} {streak} {needed} {min_width} {threshold} {} {} {}",
+                    u8::from(*edge),
+                    u8::from(*crowd),
+                    u8::from(*held),
+                )
             }
             Self::Pad(v) => format!("STATUS pad {v}"),
             Self::Frame { seen, matched } => format!("STATUS frame {seen} {matched}"),
@@ -463,18 +482,56 @@ impl Reply {
                 let attention = parts.next().ok_or_else(bad)?;
                 let live: i32 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
                 if !(-1000..=1000).contains(&score)
-                    || width == 0
-                    || !matches!(attention, "off" | "ok" | "eyes" | "away" | "unknown")
+                    || !matches!(attention, "off" | "ok" | "eyes" | "away" | "head" | "unknown")
                     || (live != -1000 && !(0..=1000).contains(&live))
-                    || parts.next().is_some()
                 {
                     return Err(bad());
                 }
+                let (streak, needed, min_width, threshold, edge, crowd, held) =
+                    if let Some(s) = parts.next() {
+                        let streak: u8 = s.parse().map_err(|_| bad())?;
+                        let needed: u8 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                        let min_width: u32 =
+                            parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                        let threshold: i32 =
+                            parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                        let edge = match parts.next().ok_or_else(bad)? {
+                            "0" => false,
+                            "1" => true,
+                            _ => return Err(bad()),
+                        };
+                        let crowd = match parts.next().ok_or_else(bad)? {
+                            "0" => false,
+                            "1" => true,
+                            _ => return Err(bad()),
+                        };
+                        let held = match parts.next().ok_or_else(bad)? {
+                            "0" => false,
+                            "1" => true,
+                            _ => return Err(bad()),
+                        };
+                        if parts.next().is_some() {
+                            return Err(bad());
+                        }
+                        (streak, needed, min_width, threshold, edge, crowd, held)
+                    } else {
+                        if width == 0 {
+                            return Err(bad());
+                        }
+                        (0, 0, 0, 0, false, false, false)
+                    };
                 Status::DiagnosticScore {
                     score,
                     width,
                     attention: attention.into(),
                     live,
+                    streak,
+                    needed,
+                    min_width,
+                    threshold,
+                    edge,
+                    crowd,
+                    held,
                 }
             }
             _ if line.starts_with("STATUS frame ") => {

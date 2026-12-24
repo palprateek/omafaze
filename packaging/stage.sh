@@ -69,6 +69,15 @@ done
 install -Dm0644 "$system/config" "$share/config"
 install -Dm0644 "$assets"/plugin/*.qml "$assets/plugin/manifest.json" -t "$share/plugin"
 install -Dm0644 "$repo/integration"/pam/* -t "$share/pam"
+install -Dm0644 "$repo/integration/libcamera/libcamera-addon.cpp" \
+    "$repo/integration/libcamera/Makefile" \
+    "$repo/integration/libcamera/omafaze-libcamera.hook" \
+    -t "$share/libcamera"
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libcamera; then
+    cp -a "$repo/integration/libcamera" "$work/libcamera-build"
+    make -C "$work/libcamera-build" -s
+    install -Dm0755 "$work/libcamera-build/libomafaze_libcamera.so" "$lib/libomafaze_libcamera.so"
+fi
 install -Dm0644 "$assets"/sddm/* -t "$usr/share/sddm/themes/omafaze"
 install -Dm0755 "$assets/greetd/greeter" "$share/greetd/greeter"
 install -Dm0644 "$assets/greetd/greeter.lua" "$share/greetd/greeter.lua"

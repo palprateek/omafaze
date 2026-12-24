@@ -19,6 +19,7 @@ pub enum Format {
     IrYuyv,
     Yuyv,
     Nv12,
+    Xr24,
     Mjpeg,
 }
 
@@ -84,6 +85,73 @@ impl Frame {
 
     pub fn grey(&self) -> &[u8] {
         &self.grey
+    }
+
+    /// Rotate the frame clockwise by `0`, `90`, `180`, or `270` degrees.
+    /// Other angles leave the frame untouched.
+    pub fn rotate(self, degrees: u16) -> Self {
+        let (w, h) = (self.width, self.height);
+        match degrees {
+            90 => {
+                let mut bgr = vec![0u8; self.bgr.len()];
+                let mut grey = vec![0u8; self.grey.len()];
+                let (nw, nh) = (h, w);
+                for y in 0..h {
+                    let nx = h - 1 - y;
+                    for x in 0..w {
+                        let ny = x;
+                        let src = y * w + x;
+                        let dst = ny * nw + nx;
+                        grey[dst] = self.grey[src];
+                        bgr[dst * 3..dst * 3 + 3].copy_from_slice(&self.bgr[src * 3..src * 3 + 3]);
+                    }
+                }
+                Self {
+                    width: nw,
+                    height: nh,
+                    bgr,
+                    grey,
+                }
+            }
+            180 => {
+                let mut bgr = vec![0u8; self.bgr.len()];
+                let mut grey = vec![0u8; self.grey.len()];
+                let n = w * h;
+                for i in 0..n {
+                    let dst = n - 1 - i;
+                    grey[dst] = self.grey[i];
+                    bgr[dst * 3..dst * 3 + 3].copy_from_slice(&self.bgr[i * 3..i * 3 + 3]);
+                }
+                Self {
+                    width: w,
+                    height: h,
+                    bgr,
+                    grey,
+                }
+            }
+            270 => {
+                let mut bgr = vec![0u8; self.bgr.len()];
+                let mut grey = vec![0u8; self.grey.len()];
+                let (nw, nh) = (h, w);
+                for y in 0..h {
+                    let nx = y;
+                    for x in 0..w {
+                        let ny = w - 1 - x;
+                        let src = y * w + x;
+                        let dst = ny * nw + nx;
+                        grey[dst] = self.grey[src];
+                        bgr[dst * 3..dst * 3 + 3].copy_from_slice(&self.bgr[src * 3..src * 3 + 3]);
+                    }
+                }
+                Self {
+                    width: nw,
+                    height: nh,
+                    bgr,
+                    grey,
+                }
+            }
+            _ => self,
+        }
     }
 
     pub fn yunet_input(&self) -> Result<Tensor, FrameError> {
@@ -251,7 +319,9 @@ impl Decoder {
         {
             return Err(FrameError::InvalidDimensions);
         }
-        let row = if matches!(format, Format::Y16 | Format::Yuyv | Format::IrYuyv) {
+        let row = if format == Format::Xr24 {
+            width * 4
+        } else if matches!(format, Format::Y16 | Format::Yuyv | Format::IrYuyv) {
             width * 2
         } else {
             width
@@ -338,9 +408,112 @@ impl Decoder {
                     }
                 }
             }
+            Format::Xr24 => {
+                for (y, row) in raw_rows.enumerate() {
+                    let g_dst = &mut frame.grey[y * width..(y + 1) * width];
+                    let b_dst = &mut frame.bgr[y * width * 3..(y + 1) * width * 3];
+                    for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                        let [b, g, r, _] = *pixel;
+                        g_dst[x] = luma(b, g, r);
+                        b_dst[x * 3..x * 3 + 3].copy_from_slice(&[b, g, r]);
+                    }
+                }
+            }
             Format::Mjpeg => return Err(FrameError::InvalidJpeg),
         }
         Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xr24_decodes_bgr_and_luma_with_stride() {
+        // 2x2 BGRX with 4 bytes of row padding (stride = 12).
+        let buf: Vec<u8> = vec![
+            10, 20, 30, 255, 40, 50, 60, 0, 99, 99, 99, 99, // row 0 + pad
+            70, 80, 90, 255, 100, 110, 120, 0, 88, 88, 88, 88, // row 1 + pad
+        ];
+        let mut decoder = Decoder::default();
+        let frame = decoder
+            .decode(
+                Layout {
+                    width: 2,
+                    height: 2,
+                    stride: 12,
+                    format: Format::Xr24,
+                },
+                &buf,
+                buf.len(),
+            )
+            .unwrap();
+        assert_eq!(frame.size(), (2, 2));
+        assert_eq!(
+            frame.bgr(),
+            &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+        );
+        assert_eq!(
+            frame.grey(),
+            &[
+                luma(10, 20, 30),
+                luma(40, 50, 60),
+                luma(70, 80, 90),
+                luma(100, 110, 120)
+            ]
+        );
+        assert_eq!(
+            decoder
+                .decode(
+                    Layout {
+                        width: 2,
+                        height: 2,
+                        stride: 12,
+                        format: Format::Xr24,
+                    },
+                    &buf,
+                    buf.len() - 5,
+                )
+                .err(),
+            Some(FrameError::ShortBuffer)
+        );
+    }
+
+    #[test]
+    fn rotate_handles_quarter_and_half_turns() {
+        // 3x2 pixels with distinct B values 0..6.
+        let bgr = vec![
+            0, 0, 0, 1, 0, 0, 2, 0, 0, // row 0
+            3, 0, 0, 4, 0, 0, 5, 0, 0, // row 1
+        ];
+        let base = Frame::from_bgr(3, 2, bgr.clone()).unwrap();
+        let r90 = base.clone_for_test().rotate(90);
+        assert_eq!(r90.size(), (2, 3));
+        // Clockwise 90°: (0,1)=3 (0,0)=0; (1,1)=4 (1,0)=1; (2,1)=5 (2,0)=2.
+        let b90: Vec<u8> = r90.bgr().chunks_exact(3).map(|p| p[0]).collect();
+        assert_eq!(b90, [3, 0, 4, 1, 5, 2]);
+        let r180 = base.clone_for_test().rotate(180);
+        assert_eq!(r180.size(), (3, 2));
+        let b180: Vec<u8> = r180.bgr().chunks_exact(3).map(|p| p[0]).collect();
+        assert_eq!(b180, [5, 4, 3, 2, 1, 0]);
+        let r270 = base.clone_for_test().rotate(270);
+        assert_eq!(r270.size(), (2, 3));
+        let b270: Vec<u8> = r270.bgr().chunks_exact(3).map(|p| p[0]).collect();
+        assert_eq!(b270, [2, 5, 1, 4, 0, 3]);
+        assert_eq!(r90.rotate(270).bgr(), bgr.as_slice());
+        assert_eq!(base.rotate(0).bgr(), bgr.as_slice());
+    }
+
+    impl Frame {
+        fn clone_for_test(&self) -> Self {
+            Self {
+                width: self.width,
+                height: self.height,
+                bgr: self.bgr.clone(),
+                grey: self.grey.clone(),
+            }
+        }
     }
 }
 

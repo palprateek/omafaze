@@ -8,6 +8,7 @@
 pub mod attention;
 pub mod bench;
 pub mod camera;
+pub mod camss;
 pub mod caps;
 pub mod config;
 pub mod dark;
@@ -15,6 +16,7 @@ pub mod emitter;
 pub mod frame;
 pub mod fusion;
 pub mod geometry;
+pub mod libcamera;
 pub mod liveness;
 pub mod logind;
 pub mod meter;

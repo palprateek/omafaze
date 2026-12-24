@@ -4,8 +4,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use faceid_core::camera::{self, Capture, ProductCamera};
+use faceid_core::camss;
 use faceid_core::config::Config;
 use faceid_core::frame::Grey;
+use faceid_core::libcamera;
 #[cfg(not(feature = "candidate-scanner"))]
 use faceid_core::frame::Rgb;
 #[cfg(not(feature = "candidate-scanner"))]
@@ -13,7 +15,7 @@ use faceid_core::geometry::{Face, Rect, align};
 use faceid_core::models;
 #[cfg(not(feature = "candidate-scanner"))]
 use faceid_core::models::{AnchorConfig, ModelSet};
-use faceid_core::{Error, Result, attention, config_path, model_dir, pad};
+use faceid_core::{Error, Result, attention, config_path, model_dir, pad, policy};
 
 pub(crate) fn dispatch(args: &[String]) -> Option<Result<i32>> {
     let code = match args.get(1)?.as_str() {
@@ -21,6 +23,7 @@ pub(crate) fn dispatch(args: &[String]) -> Option<Result<i32>> {
         "cameras" => cameras(),
         "emitter" => emitter(),
         "check-camera" => check_camera(args.get(2).is_some_and(|arg| arg == "webcam")),
+        "password-status" => password_status(args.get(2).map(String::as_str).unwrap_or("")),
         "selftest" => selftest(&model_dir()).map(|()| ok()),
         "check-models" => check_models(&model_dir()).map(|()| ok()),
         "backend-id" => {
@@ -30,6 +33,22 @@ pub(crate) fn dispatch(args: &[String]) -> Option<Result<i32>> {
         _ => return None,
     };
     Some(code)
+}
+
+fn password_status(user: &str) -> Result<i32> {
+    let cfg = Config::load(config_path())?;
+    let uid = policy::uid_of(user);
+    let due = uid.is_some_and(|u| policy::password_due(u, cfg.password_every));
+    let days_left = uid.and_then(|u| policy::password_days_left(u, cfg.password_every));
+    println!(
+        "{}",
+        serde_json::json!({
+            "every": cfg.password_every,
+            "due": due,
+            "daysLeft": days_left,
+        })
+    );
+    Ok(0)
 }
 
 fn ok() -> i32 {
@@ -48,7 +67,7 @@ fn probe_line(camera: &ProductCamera) -> String {
     let info = &camera.info;
     let kind = if info.is_ir { "ir" } else { "webcam" };
     format!(
-        "{}\t{}\t{w}x{h}\t{}\t{kind}",
+        "{}\t{}\t{w}x{h}\t{}\t{kind}\tv4l2",
         info.path.display(),
         info.name,
         fourcc(camera.fourcc),
@@ -58,32 +77,128 @@ fn probe_line(camera: &ProductCamera) -> String {
 fn probe(webcam: bool) -> Result<i32> {
     let mut cfg = Config::load(config_path())?;
     cfg.rgb_fallback |= webcam;
-    if let (_, Some(camera)) = camera::product_cameras(&cfg, false) {
-        println!("{}", probe_line(&camera));
-        Ok(0)
-    } else {
+    if cfg.device == "camss" {
+        if let Some(cam) = camss::discover() {
+            println!(
+                "{}\t{}\t{}x{}\tGREY\tir\tmedia",
+                cam.video_path.display(),
+                cam.sensor_name,
+                cam.width,
+                cam.height
+            );
+            return Ok(0);
+        }
         println!("none");
-        Ok(1)
+        return Ok(1);
     }
+    if cfg.device.starts_with("libcamera") {
+        let cams = libcamera::enumerate();
+        if let Some(desc) = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback) {
+            let kind = if desc.is_ir { "ir" } else { "webcam" };
+            let fmt = if desc.is_ir { "GREY" } else { "XR24" };
+            println!(
+                "{}\t{}\t{}x{}\t{fmt}\t{kind}\tlibcamera",
+                desc.selector(),
+                desc.model,
+                desc.width,
+                desc.height
+            );
+            return Ok(0);
+        }
+        println!("none");
+        return Ok(1);
+    }
+    let (_, v4l) = camera::product_cameras(&cfg, false);
+    if let Some(camera) = v4l.as_ref().filter(|c| c.info.is_ir) {
+        println!("{}", probe_line(camera));
+        return Ok(0);
+    }
+    if cfg.device == "auto"
+        && let Some(cam) = camss::discover()
+    {
+        println!(
+            "{}\t{}\t{}x{}\tGREY\tir\tmedia",
+            cam.video_path.display(),
+            cam.sensor_name,
+            cam.width,
+            cam.height
+        );
+        return Ok(0);
+    }
+    if let Some(camera) = v4l {
+        println!("{}", probe_line(&camera));
+        return Ok(0);
+    }
+    if cfg.device == "auto" {
+        let cams = libcamera::enumerate();
+        if let Some(desc) = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback) {
+            let kind = if desc.is_ir { "ir" } else { "webcam" };
+            let fmt = if desc.is_ir { "GREY" } else { "XR24" };
+            println!(
+                "{}\t{}\t{}x{}\t{fmt}\t{kind}\tlibcamera",
+                desc.selector(),
+                desc.model,
+                desc.width,
+                desc.height
+            );
+            return Ok(0);
+        }
+    }
+    println!("none");
+    Ok(1)
 }
 
 fn check_camera(webcam: bool) -> Result<i32> {
     let mut cfg = Config::load(config_path())?;
     cfg.rgb_fallback |= webcam;
+    if cfg.device == "camss" {
+        return Ok(i32::from(camss::discover().is_none()));
+    }
+    if cfg.device.starts_with("libcamera") {
+        let cams = libcamera::enumerate();
+        return Ok(i32::from(
+            libcamera::select(&cams, &cfg.device, cfg.rgb_fallback).is_none(),
+        ));
+    }
     let (_, camera) = camera::product_cameras(&cfg, false);
-    Ok(i32::from(!camera.is_some_and(|c| c.scan_compatible(&cfg))))
+    if camera.is_some_and(|c| c.scan_compatible(&cfg)) {
+        return Ok(0);
+    }
+    if cfg.device == "auto" && camss::discover().is_some() {
+        return Ok(0);
+    }
+    if cfg.device == "auto" {
+        let cams = libcamera::enumerate();
+        if libcamera::select(&cams, &cfg.device, cfg.rgb_fallback).is_some() {
+            return Ok(0);
+        }
+    }
+    Ok(1)
 }
 
 fn cameras() -> Result<i32> {
     let cfg = Config::load(config_path())?;
     let (nodes, chosen) = camera::product_cameras(&cfg, true);
-    if nodes.is_empty() {
-        println!("no cameras");
-    }
+    let camss_cam = camss::discover();
+    let lc_cams = libcamera::enumerate();
+    let lc_chosen = if chosen.is_none() && camss_cam.is_none() || cfg.device.starts_with("libcamera")
+    {
+        libcamera::select(&lc_cams, &cfg.device, cfg.rgb_fallback)
+    } else {
+        None
+    };
+    let camss_chosen = camss_cam.as_ref().is_some_and(|_| {
+        cfg.device == "camss"
+            || (cfg.device == "auto" && !chosen.as_ref().is_some_and(|c| c.info.is_ir))
+    });
+    let mut any = false;
     for node in nodes {
-        let verdict = if chosen
-            .as_ref()
-            .is_some_and(|camera| camera.info.path.as_os_str() == node.path.as_os_str())
+        any = true;
+        let verdict = if !camss_chosen
+            && !cfg.device.starts_with("libcamera")
+            && chosen
+                .as_ref()
+                .is_some_and(|camera| camera.info.path.as_os_str() == node.path.as_os_str())
         {
             "used by Omafaze"
         } else if node.is_ir_candidate() {
@@ -99,7 +214,38 @@ fn cameras() -> Result<i32> {
             formats.join(",")
         );
     }
-    Ok(i32::from(chosen.is_none()))
+    if let Some(ref cam) = camss_cam {
+        any = true;
+        let verdict = if camss_chosen {
+            "used by Omafaze"
+        } else {
+            "IR candidate (CAMSS pipeline)"
+        };
+        println!(
+            "{}\t{}\tGREY\t{verdict}",
+            cam.video_path.display(),
+            cam.sensor_name
+        );
+    }
+    for desc in &lc_cams {
+        any = true;
+        let verdict = if lc_chosen.is_some_and(|c| c.id == desc.id) {
+            "used by Omafaze"
+        } else if desc.location == libcamera::Location::Back {
+            "back camera, not used"
+        } else {
+            "libcamera candidate"
+        };
+        println!(
+            "{}\t{}\tlibcamera\t{verdict}",
+            desc.selector(),
+            desc.model
+        );
+    }
+    if !any {
+        println!("no cameras");
+    }
+    Ok(i32::from(chosen.is_none() && !camss_chosen && lc_chosen.is_none()))
 }
 
 fn emitter_verdict(verdict: &str) -> i32 {
@@ -110,10 +256,39 @@ fn emitter_verdict(verdict: &str) -> i32 {
 fn emitter() -> Result<i32> {
     let cfg = Config::load(config_path())?;
     let (_, Some(camera)) = camera::product_cameras(&cfg, false) else {
+        if let Some(cam) = camss::discover() {
+            let mut capture = match camss::CamssCapture::open(&cam) {
+                Ok(cap) => cap,
+                Err(_) => return Ok(emitter_verdict("error")),
+            };
+            let started = Instant::now();
+            let mut means = Vec::with_capacity(40);
+            while means.len() < 40 {
+                let Some(remaining) = Duration::from_millis(2500).checked_sub(started.elapsed())
+                else {
+                    break;
+                };
+                let Ok(frame) = capture.next_frame(remaining) else {
+                    break;
+                };
+                if let Some(mean) = area_mean(&Grey {
+                    width: frame.width,
+                    height: frame.height,
+                    data: frame.bytes,
+                }) {
+                    means.push(mean);
+                }
+            }
+            drop(capture);
+            let (line, code) = emitter_report(&means);
+            println!("{line}");
+            return Ok(code);
+        }
         return Ok(emitter_verdict("no-camera"));
     };
-    // Do not run the donor's emitter or exposure-control writes.
-    let mut capture = match Capture::open_product(&camera) {
+    // Wake Windows Hello IR illuminators that start off (unless emitter=off),
+    // matching normal capture behavior so emitter reflects what scans see.
+    let mut capture = match Capture::open_product_with_emitter(&camera, &cfg.emitter) {
         Ok(capture) => capture,
         Err(Error::Busy(_)) => return Ok(emitter_verdict("busy")),
         Err(_) => return Ok(emitter_verdict("error")),
@@ -190,10 +365,13 @@ fn emitter_report(means: &[f64]) -> (String, i32) {
     let pairs = frames - 1;
     let (lit, unlit) = (hi / pairs as f64, lo / pairs as f64);
     let mean = means.iter().sum::<f64>() / frames as f64;
+    // Only pulsing proves an active IR illuminator. Steady brightness >= 18
+    // cannot distinguish an always-on emitter from daylight/ambient IR, so
+    // report it as `steady-ambient` (exit 2) rather than passing blindly.
     let (verdict, code) = if alternating * 10 >= pairs * 6 {
         ("pulsing", 0)
     } else if mean >= 18.0 {
-        ("steady", 0)
+        ("steady-ambient", 2)
     } else {
         ("dark", 3)
     };
@@ -324,7 +502,7 @@ mod tests {
         };
         assert_eq!(
             probe_line(&camera),
-            "/dev/video2\tIntegrated: IR\t640x480\tY16\tir"
+            "/dev/video2\tIntegrated: IR\t640x480\tY16\tir\tv4l2"
         );
     }
 
@@ -346,12 +524,19 @@ mod tests {
                 3
             )
         );
-        assert_eq!(emitter_report(&[18.0; 6]).1, 0);
+        assert_eq!(
+            emitter_report(&[18.0; 6]),
+            (
+                r#"{"verdict":"steady-ambient","frames":6,"lit":18.0,"unlit":18.0,"mean":18.0}"#
+                    .into(),
+                2
+            )
+        );
         assert_eq!(
             emitter_report(&[100.0; 9]),
             (r#"{"verdict":"no-frames","frames":5}"#.into(), 1)
         );
-        assert_eq!(emitter_report(&[100.0; 8]).1, 0);
+        assert_eq!(emitter_report(&[100.0; 8]).1, 2);
     }
 
     #[test]

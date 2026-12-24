@@ -9,15 +9,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use faceid_core::camera::product_cameras;
+use faceid_core::camss;
 use faceid_core::caps::Profile;
 use faceid_core::config::Config;
+use faceid_core::libcamera;
 use faceid_core::pipeline::{
     Channel as ProductChannel, ChannelEvent, ChoiceOutcome, Mode, Outcome, ScanJob,
     may_retry_covered, wait_for_choice,
 };
 use faceid_core::protocol::{Choice, Reply, Status as ProductStatus, Verdict};
 use faceid_core::{Error, Result};
-use omafaze_candidate_scanner::camera::{Source, V4lCapture};
+use omafaze_candidate_scanner::camera::{AnyCapture, Source};
 use omafaze_candidate_scanner::{
     AttentionVerdict, Camera, Channel as CandidateChannel, Config as DonorConfig, Control,
     Error as CandidateError, Event, Gallery, LivenessFailure, Outcome as DonorOutcome,
@@ -32,15 +34,47 @@ pub fn run(job: &ScanJob, cfg: &Config, channel: &mut impl ProductChannel) -> Re
         return Err(Error::Protocol("candidate job without a gallery".into()));
     }
 
-    let (_, selected) = product_cameras(cfg, false);
-    let Some(selected) = selected else {
+    let (_, v4l_selected) = if cfg.device == "camss" || cfg.device.starts_with("libcamera") {
+        (Vec::new(), None)
+    } else {
+        product_cameras(cfg, false)
+    };
+    let camss_selected = if cfg.device == "camss"
+        || (cfg.device == "auto" && !v4l_selected.as_ref().is_some_and(|c| c.info.is_ir))
+    {
+        camss::discover()
+    } else {
+        None
+    };
+    let lc_selected = if cfg.device.starts_with("libcamera")
+        || (cfg.device == "auto" && v4l_selected.is_none() && camss_selected.is_none())
+    {
+        let cams = libcamera::enumerate();
+        libcamera::select(&cams, &cfg.device, cfg.rgb_fallback).cloned()
+    } else {
+        None
+    };
+    let (is_ir, emitter_info, profile) = if let Some(ref selected) = v4l_selected {
+        if selected.info.is_ir || camss_selected.is_none() {
+            (
+                selected.info.is_ir,
+                Some(selected.info.clone()),
+                Profile::load_for(&selected.info),
+            )
+        } else {
+            (true, None, None)
+        }
+    } else if camss_selected.is_some() {
+        (true, None, None)
+    } else if let Some(ref desc) = lc_selected {
+        (desc.is_ir, None, None)
+    } else {
         return Ok(finish(
             Verdict::Unavailable("no-camera".into()),
             false,
             None,
         ));
     };
-    let is_ir = selected.info.is_ir;
     if !is_ir && !cfg.rgb_fallback {
         return Ok(finish(
             Verdict::Unavailable("ir-required".into()),
@@ -73,8 +107,9 @@ pub fn run(job: &ScanJob, cfg: &Config, channel: &mut impl ProductChannel) -> Re
         }
     }
 
-    let _ = faceid_core::emitter::apply_for_capture(&selected.info, &cfg.emitter);
-    let profile = Profile::load_for(&selected.info);
+    if let Some(ref info) = emitter_info {
+        let _ = faceid_core::emitter::apply_for_capture(info, &cfg.emitter);
+    }
     let mut donor = donor_config(cfg, &job.service, camera);
     if job.mode == Mode::Test {
         donor.timeout = Duration::from_secs(8);
@@ -85,7 +120,7 @@ pub fn run(job: &ScanJob, cfg: &Config, channel: &mut impl ProductChannel) -> Re
 
     let mut covered = 0;
     loop {
-        let source = match V4lCapture::open(cfg) {
+        let source = match AnyCapture::open(cfg) {
             Ok(source) => source,
             Err(error) => return Ok(error_outcome(error, is_ir, None)),
         };
@@ -348,6 +383,13 @@ impl<C: ProductChannel> CandidateChannel for Adapter<'_, C> {
                 width: diag.width.round() as u32,
                 attention: attention.into(),
                 live: (diag.live.unwrap_or(0.0) * 1000.0).round() as i32,
+                streak: diag.streak,
+                needed: diag.needed,
+                min_width: diag.min_width.round() as u32,
+                threshold: (diag.threshold * 1000.0).round() as i32,
+                edge: diag.edge,
+                crowd: diag.crowd,
+                held: diag.held,
             })?;
         }
         Ok(())

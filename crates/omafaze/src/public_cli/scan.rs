@@ -80,6 +80,9 @@ fn result_message(result: &str, detail: &str) -> String {
             }
         }
         ("unavailable", "lid-closed") => "Lid is closed".into(),
+        ("unavailable", "password-due") => {
+            "Password reminder is due — unlock once with your password to reset".into()
+        }
         ("unavailable", "camera") => "Camera unavailable".into(),
         ("unavailable", "no-camera") => "No IR camera found".into(),
         ("fail", _) => "Not recognized".into(),
@@ -170,6 +173,10 @@ fn stream_test(reader: &mut impl BufRead, out: &mut impl Write, as_json: bool) -
             }
             ["SCORE", score, ..] => {
                 let score = number(score).ok_or("invalid score from Omafaze service")?;
+                let width = match parts.get(2..4) {
+                    Some(["width", value]) => value.parse::<u32>().ok(),
+                    _ => None,
+                };
                 let attention = match parts.get(4..6) {
                     Some(["attention", word]) => *word,
                     _ => "off",
@@ -180,27 +187,55 @@ fn stream_test(reader: &mut impl BufRead, out: &mut impl Write, as_json: bool) -
                     }
                     _ => -1.0,
                 };
+                let (streak, min_width, threshold, edge, crowd, held) =
+                    parse_gate_tokens(&parts);
                 best = Some(best.map_or(score, |old| old.max(score)));
                 seen.insert(attention.to_owned());
                 if as_json {
-                    let score = serde_json::json!(score);
-                    let attention = serde_json::json!(attention);
-                    let live = serde_json::json!(live);
-                    emit(
-                        out,
-                        &format!(
-                            r#"{{"type": "score", "score": {score}, "attention": {attention}, "live": {live}}}"#
-                        ),
-                    )?;
+                    let payload = serde_json::json!({
+                        "type": "score",
+                        "score": score,
+                        "width": width,
+                        "attention": attention,
+                        "live": live,
+                        "streak": streak,
+                        "minWidth": min_width,
+                        "threshold": threshold,
+                        "edge": edge,
+                        "crowd": crowd,
+                        "held": held,
+                    });
+                    emit(out, &payload.to_string())?;
                 } else {
-                    let live = if live >= 0.0 {
-                        format!("   real face {live:.2}")
-                    } else {
+                    let mut extras = Vec::new();
+                    if live >= 0.0 {
+                        extras.push(format!("real face {live:.2}"));
+                    }
+                    if let Some(st) = streak {
+                        extras.push(format!("streak {st}"));
+                    }
+                    if let (Some(w), Some(mw)) = (width, min_width)
+                        && mw > 0
+                    {
+                        extras.push(format!("width {w}/{mw}"));
+                    }
+                    if edge {
+                        extras.push("cut by frame edge".into());
+                    }
+                    if crowd {
+                        extras.push("second face in view".into());
+                    }
+                    if held {
+                        extras.push("cooldown after stranger/crowd".into());
+                    }
+                    let suffix = if extras.is_empty() {
                         String::new()
+                    } else {
+                        format!("   {}", extras.join("  "))
                     };
                     emit(
                         out,
-                        &format!("  score {score:.3}   {}{live}", eyes_description(attention)),
+                        &format!("  score {score:.3}   {}{suffix}", eyes_description(attention)),
                     )?;
                 }
             }
@@ -233,6 +268,29 @@ fn stream_test(reader: &mut impl BufRead, out: &mut impl Write, as_json: bool) -
             _ => {}
         }
     }
+}
+
+fn parse_gate_tokens(parts: &[&str]) -> (Option<String>, Option<u32>, Option<f64>, bool, bool, bool) {
+    let mut streak = None;
+    let mut min_width = None;
+    let mut threshold = None;
+    let mut edge = false;
+    let mut crowd = false;
+    let mut held = false;
+    let mut i = 8usize;
+    while i + 1 < parts.len() {
+        match parts[i] {
+            "streak" => streak = Some(parts[i + 1].to_owned()),
+            "min_width" => min_width = parts[i + 1].parse().ok(),
+            "threshold" => threshold = number(parts[i + 1]),
+            "edge" => edge = parts[i + 1] == "1",
+            "crowd" => crowd = parts[i + 1] == "1",
+            "held" => held = parts[i + 1] == "1",
+            _ => {}
+        }
+        i += 2;
+    }
+    (streak, min_width, threshold, edge, crowd, held)
 }
 
 #[cfg(test)]

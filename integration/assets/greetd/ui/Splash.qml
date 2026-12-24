@@ -77,9 +77,9 @@ PanelWindow {
 
   Item {
     id: field
-    // The field stays up while the camera scans, so a password can be typed
-    // before the scan finishes and is used if it misses.
-    visible: window.shell.phase === "password" || window.shell.phase === "scan"
+    // The field stays up while the camera scans or when the opt-in PIN method
+    // is active, so typing cancels the scan immediately or submits the PIN.
+    visible: window.shell.phase === "password" || window.shell.phase === "scan" || window.shell.phase === "pin"
     onVisibleChanged: if (!visible) {
       pointer.moved = false
       window.reveal(false)
@@ -242,6 +242,7 @@ PanelWindow {
 
   // A boot hook's message, under the field or the bar.
   Text {
+    id: statusMessage
     x: (parent.width - width) / 2
     y: field.y + field.height + 24
     width: Math.min(implicitWidth, parent.width - 80)
@@ -251,6 +252,37 @@ PanelWindow {
     font.family: mono.name
     font.pixelSize: 16
     color: window.colors.foreground
+  }
+
+  // Optional separate PAM-backed PIN fallback button (issue #28). Shown only
+  // when `greetd_pin=on` and `/etc/pam.d/<greetd_pin_service>` is configured.
+  Rectangle {
+    visible: field.visible && !!window.shell.pinAvailable
+    x: (parent.width - width) / 2
+    y: statusMessage.y + statusMessage.height + 16
+    width: Math.ceil(pinToggleText.implicitWidth) + 24
+    height: 30
+    radius: 4
+    color: pinToggleMouse.containsMouse ? Qt.rgba(255, 255, 255, 0.14) : Qt.rgba(255, 255, 255, 0.06)
+    border.width: 1
+    border.color: window.shell.phase === "pin" ? window.colors.accent : Qt.rgba(255, 255, 255, 0.25)
+
+    Text {
+      id: pinToggleText
+      anchors.centerIn: parent
+      text: window.shell.phase === "pin" ? "Use password" : "Use PIN"
+      font.family: mono.name
+      font.pixelSize: 13
+      color: window.colors.foreground
+    }
+
+    MouseArea {
+      id: pinToggleMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: window.shell.togglePin()
+    }
   }
 
   // Keys arrive through an invisible TextInput rather than a plain Item

@@ -176,6 +176,13 @@ pub struct Diagnostic {
     pub live: Option<f32>,
     pub gaze: [f32; 2],
     pub eyes: f32,
+    pub streak: u8,
+    pub needed: u8,
+    pub min_width: f32,
+    pub threshold: f64,
+    pub edge: bool,
+    pub crowd: bool,
+    pub held: bool,
 }
 
 #[derive(Default, Debug)]
@@ -339,17 +346,55 @@ impl Scan {
                 .largest
                 .map_or(MeteringTarget::Search, MeteringTarget::Face),
         );
-        let Some(face) = found
-            .largest
-            .filter(|face| face.bounds[2] >= min_width && face_in_view(face, frame.size()))
-        else {
+        let mut edge = false;
+        let Some(face) = found.largest.filter(|face| {
+            let in_view = face_in_view(face, frame.size());
+            if !in_view {
+                edge = true;
+            }
+            face.bounds[2] >= min_width && in_view
+        }) else {
             self.streak = 0;
+            if self.cfg.diagnostic && edge {
+                out.diagnostic = Some(Diagnostic {
+                    score: 0.0,
+                    width: found.largest.map_or(0.0, |f| f.bounds[2]),
+                    attention: None,
+                    live: None,
+                    gaze: self.last_gaze,
+                    eyes: self.last_eyes,
+                    streak: 0,
+                    needed: self.cfg.needed(),
+                    min_width,
+                    threshold: self.cfg.threshold,
+                    edge: true,
+                    crowd: false,
+                    held: false,
+                });
+            }
             self.set_status(out, Status::NoFace);
             return Ok(None);
         };
         if found.count > 1 {
             self.streak = 0;
             self.crowd = Some(at);
+            if self.cfg.diagnostic {
+                out.diagnostic = Some(Diagnostic {
+                    score: 0.0,
+                    width: face.bounds[2],
+                    attention: None,
+                    live: None,
+                    gaze: self.last_gaze,
+                    eyes: self.last_eyes,
+                    streak: 0,
+                    needed: self.cfg.needed(),
+                    min_width,
+                    threshold: self.cfg.threshold,
+                    edge: false,
+                    crowd: true,
+                    held: false,
+                });
+            }
             self.set_status(out, Status::NoMatch);
             return Ok(None);
         }
@@ -410,42 +455,38 @@ impl Scan {
         } else {
             (None, None)
         };
-        if self.cfg.diagnostic {
-            out.diagnostic = Some(Diagnostic {
-                score,
-                width: bounds[2],
-                attention,
-                live,
-                gaze: self.last_gaze,
-                eyes: self.last_eyes,
-            });
-        }
+        let held = self.crowd.is_some_and(|then| at - then < HOLD)
+            || self
+                .stranger
+                .is_some_and(|(then, old)| at - then < HOLD && moved(bounds, old));
+        let next_streak;
         if score < self.cfg.threshold {
             self.rejected = true;
             self.streak = 0;
+            next_streak = 0;
             if score < STRANGER {
                 self.stranger = Some((at, bounds));
             }
             self.set_status(out, Status::NoMatch);
-        } else if self.crowd.is_some_and(|then| at - then < HOLD)
-            || self
-                .stranger
-                .is_some_and(|(then, old)| at - then < HOLD && moved(bounds, old))
-        {
+        } else if held {
             self.streak = 0;
+            next_streak = 0;
             self.set_status(out, Status::NoMatch);
         } else if let Some(verdict) = attention.filter(|v| *v != Verdict::Attentive) {
             if verdict != Verdict::GazeAway {
                 self.streak = 0;
             }
+            next_streak = self.streak;
             self.inattentive = self.inattentive.saturating_add(1);
             self.set_status(out, Status::Attention);
         } else if live.is_some_and(|v| v < omafaze_original_attention::RgbLiveness::THRESHOLD) {
             self.streak = 0;
+            next_streak = 0;
             self.not_live = self.not_live.saturating_add(1);
             self.set_status(out, Status::NotLive);
         } else {
             self.streak += 1;
+            next_streak = self.streak;
             if self.streak < self.cfg.needed() {
                 self.set_status(out, Status::Face);
             } else if self.cfg.camera == Camera::Rgb && self.cfg.head_turns {
@@ -455,8 +496,42 @@ impl Scan {
                 };
                 self.challenge = Some(challenge);
             } else {
+                if self.cfg.diagnostic {
+                    out.diagnostic = Some(Diagnostic {
+                        score,
+                        width: bounds[2],
+                        attention,
+                        live,
+                        gaze: self.last_gaze,
+                        eyes: self.last_eyes,
+                        streak: next_streak,
+                        needed: self.cfg.needed(),
+                        min_width,
+                        threshold: self.cfg.threshold,
+                        edge: false,
+                        crowd: false,
+                        held: false,
+                    });
+                }
                 return Ok(Some(Outcome::Match));
             }
+        }
+        if self.cfg.diagnostic {
+            out.diagnostic = Some(Diagnostic {
+                score,
+                width: bounds[2],
+                attention,
+                live,
+                gaze: self.last_gaze,
+                eyes: self.last_eyes,
+                streak: next_streak,
+                needed: self.cfg.needed(),
+                min_width,
+                threshold: self.cfg.threshold,
+                edge: false,
+                crowd: false,
+                held,
+            });
         }
         Ok(None)
     }

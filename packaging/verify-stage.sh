@@ -56,7 +56,7 @@ cmp "$here/models/YUNET-LICENSE" "$licenses/YUNET-LICENSE"
 cmp "$here/models/GAZE-LICENSE" "$licenses/GAZE-LICENSE"
 cmp "$here/models/APACHE-2.0" "$licenses/APACHE-2.0"
 cmp "$here/THIRD-PARTY-RUST" "$licenses/THIRD-PARTY-RUST"
-[[ -s $share/config && -s $share/plugin/Settings.qml && -s $share/plugin/manifest.json ]]
+[[ -s $share/config && -s $share/plugin/Settings.qml && -s $share/plugin/BarWidget.qml && -s $share/plugin/manifest.json ]]
 for pam in omafaze-lock polkit-1.auth sddm.auth omarchy-login.auth sudo.auth; do
     [[ -s $share/pam/$pam ]] || die "missing PAM template: $pam"
 done

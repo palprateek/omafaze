@@ -11,6 +11,9 @@ use std::time::Duration;
 pub const SEGMENTS: usize = 24;
 pub const LIMIT: Duration = Duration::from_secs(45);
 const EYE_GRACE: Duration = Duration::from_secs(8);
+const STEADY_FOR: Duration = Duration::from_millis(500);
+const CENTER_WAIT_MAX: Duration = Duration::from_secs(3);
+const STEADY_WITHIN: f32 = 0.04;
 const CENTER_SAMPLES: usize = 5;
 pub(crate) const FRONTAL_MAX: usize = 8;
 
@@ -119,7 +122,7 @@ pub struct Enrollment {
     measure_eyes: bool,
     last_elapsed: Duration,
     eyes_since: Option<Duration>,
-    center_sum: Pose,
+    center_samples: Vec<(Duration, Pose)>,
     center: Option<Pose>,
     gaze: Vec<Pose>,
     frontal: Vec<Embedding>,
@@ -134,7 +137,7 @@ impl Enrollment {
             measure_eyes,
             last_elapsed: Duration::ZERO,
             eyes_since: None,
-            center_sum: Pose::default(),
+            center_samples: Vec::new(),
             center: None,
             gaze: Vec::new(),
             frontal: Vec::new(),
@@ -190,25 +193,14 @@ impl Enrollment {
             if !self.eyes_ready(elapsed, eyes) {
                 return Ok(Hint::OpenEyes);
             }
-            self.frontal.push(sample(embed)?);
-            self.center_sum.yaw += pose.yaw;
-            self.center_sum.pitch += pose.pitch;
-            if self.frontal.len() == CENTER_SAMPLES {
-                let scale = 1.0 / CENTER_SAMPLES as f32;
-                let center = Pose {
-                    yaw: self.center_sum.yaw * scale,
-                    pitch: self.center_sum.pitch * scale,
-                };
-                if !center.is_finite() {
-                    return Err(EnrollmentError::InvalidObservation);
-                }
-                self.center = Some(center);
+            if self.frontal.len() < CENTER_SAMPLES {
+                self.frontal.push(sample(embed)?);
             }
+            self.take_center(elapsed, pose)?;
             return Ok(Hint::Straight);
         };
 
-        let yaw = pose.yaw - center.yaw;
-        let pitch = (pose.pitch - center.pitch) * 1.6;
+        let (yaw, pitch) = head_turn(pose, center);
         let mag = yaw.hypot(pitch);
         if mag < 0.07 {
             if self.frontal.len() < FRONTAL_MAX && self.eyes_ready(elapsed, eyes) {
@@ -220,17 +212,60 @@ impl Enrollment {
             return Ok(Hint::TooFar);
         }
         if mag > 0.12 {
-            let angle = f64::from((-yaw).atan2(-pitch));
-            // Use signed modulo. Float atan2 may round -pi slightly below
-            // double PI, which puts the first intermediate index at -1.
-            let index = (((angle + PI) / (2.0 * PI) * SEGMENTS as f64).floor() as i32
-                + (SEGMENTS / 2) as i32)
-                .rem_euclid(SEGMENTS as i32) as usize;
+            let index = segment_of(yaw, pitch);
             if self.angled[index].is_none() {
                 self.angled[index] = Some(sample(embed)?);
             }
         }
         Ok(Hint::KeepGoing)
+    }
+
+    /// Wait until straight-ahead poses hold steady for 0.5 s within 0.04; if
+    /// the head keeps moving past 3 s, fall back to the median pose so
+    /// enrollment always proceeds.
+    fn take_center(&mut self, elapsed: Duration, pose: Pose) -> Result<(), EnrollmentError> {
+        self.center_samples.push((elapsed, pose));
+        let mut from = self.center_samples.len();
+        while from > 0
+            && elapsed.saturating_sub(self.center_samples[from - 1].0) < STEADY_FOR
+        {
+            from -= 1;
+        }
+        if from > 0 {
+            from -= 1; // newest sample at least STEADY_FOR old opens the window
+            let window = &self.center_samples[from..];
+            let scale = 1.0 / window.len() as f32;
+            let mean = Pose {
+                yaw: window.iter().map(|(_, p)| p.yaw).sum::<f32>() * scale,
+                pitch: window.iter().map(|(_, p)| p.pitch).sum::<f32>() * scale,
+            };
+            if !mean.is_finite() {
+                return Err(EnrollmentError::InvalidObservation);
+            }
+            let spread = window
+                .iter()
+                .map(|(_, p)| {
+                    let (dx, dy) = head_turn(*p, mean);
+                    dx.hypot(dy)
+                })
+                .fold(0.0f32, f32::max);
+            if spread <= STEADY_WITHIN {
+                self.center = Some(mean);
+                return Ok(());
+            }
+        }
+        let first = self.center_samples[0].0;
+        if elapsed.saturating_sub(first) >= CENTER_WAIT_MAX {
+            let center = Pose {
+                yaw: median(self.center_samples.iter().map(|(_, p)| p.yaw).collect()),
+                pitch: median(self.center_samples.iter().map(|(_, p)| p.pitch).collect()),
+            };
+            if !center.is_finite() {
+                return Err(EnrollmentError::InvalidObservation);
+            }
+            self.center = Some(center);
+        }
+        Ok(())
     }
 
     fn eyes_ready(&mut self, elapsed: Duration, read: impl FnOnce() -> Option<EyeReading>) -> bool {
@@ -315,4 +350,127 @@ fn median(mut values: Vec<f32>) -> f32 {
     let mid = values.len() / 2;
     let (_, value, _) = values.select_nth_unstable_by(mid, f32::total_cmp);
     *value
+}
+
+/// Pitch moves less than yaw for the same head turn; looking up while keeping
+/// eyes on a screen below the camera moves it less again, so upward pitch gets
+/// an extra 1.5x boost (matches omaFace v1.3.0 `6a00efc`).
+fn head_turn(pose: Pose, center: Pose) -> (f32, f32) {
+    let dx = pose.yaw - center.yaw;
+    let mut dy = pose.pitch - center.pitch;
+    dy *= if dy < 0.0 { 1.6 * 1.5 } else { 1.6 };
+    (dx, dy)
+}
+
+fn segment_of(yaw: f32, pitch: f32) -> usize {
+    let angle = f64::from((-yaw).atan2(-pitch));
+    // Use signed modulo. Float atan2 may round -pi slightly below
+    // double PI, which puts the first intermediate index at -1.
+    (((angle + PI) / (2.0 * PI) * SEGMENTS as f64).floor() as i32 + (SEGMENTS / 2) as i32)
+        .rem_euclid(SEGMENTS as i32) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face_at(yaw: f32, pitch: f32) -> Observation {
+        Observation {
+            face: Some(Face {
+                in_view: true,
+                width: 120.0,
+                confidence: 0.95,
+                pose: Pose { yaw, pitch },
+            }),
+            count: 1,
+        }
+    }
+
+    fn unit_sample() -> Option<Embedding> {
+        let mut e = [0.0f32; 128];
+        e[0] = 1.0;
+        Some(e)
+    }
+
+    #[test]
+    fn upward_tilt_counts_more_than_downward_tilt() {
+        let mut e = Enrollment::new(Camera::Rgb, 70, false);
+        for i in 0..9 {
+            e.observe(Duration::from_millis(i * 70), face_at(0.0, 0.5), || None, unit_sample)
+                .unwrap();
+        }
+        assert!(e.center.is_some());
+        let p = e
+            .observe(Duration::from_millis(700), face_at(0.0, 0.44), || None, unit_sample)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.filled.iter().filter(|&&f| f).count(), 1);
+        assert!(p.filled[0], "upward tilt should fill top segment");
+        let p = e
+            .observe(Duration::from_millis(800), face_at(0.0, 0.56), || None, unit_sample)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p.filled.iter().filter(|&&f| f).count(),
+            1,
+            "same downward tilt stays under threshold"
+        );
+        let (dx, dy) = head_turn(Pose { yaw: -0.3, pitch: 0.5 }, Pose { yaw: 0.0, pitch: 0.5 });
+        assert_eq!(segment_of(dx, dy), 6);
+    }
+
+    #[test]
+    fn center_waits_for_steady_pose_then_falls_back_to_median() {
+        let mut moving = Enrollment::new(Camera::Ir, 70, false);
+        let mut t = 0u64;
+        while t < 1000 {
+            let yaw = 0.3 - 0.3 * (t as f32 / 1000.0);
+            moving
+                .observe(Duration::from_millis(t), face_at(yaw, 0.5), || None, unit_sample)
+                .unwrap();
+            t += 70;
+        }
+        assert!(moving.center.is_none(), "no center while moving");
+        while t < 2000 {
+            moving
+                .observe(Duration::from_millis(t), face_at(0.05, 0.5), || None, unit_sample)
+                .unwrap();
+            t += 70;
+        }
+        let center = moving.center.expect("center locks once steady");
+        assert!((center.yaw - 0.05).abs() < 0.01);
+        assert!((center.pitch - 0.5).abs() < 1e-4);
+
+        let mut wobble = Enrollment::new(Camera::Ir, 70, false);
+        let offsets = [-0.05f32, 0.0, 0.05];
+        let mut idx = 0usize;
+        let mut wt = 0u64;
+        while wt < 2900 {
+            wobble
+                .observe(
+                    Duration::from_millis(wt),
+                    face_at(offsets[idx % 3], 0.5),
+                    || None,
+                    unit_sample,
+                )
+                .unwrap();
+            idx += 1;
+            wt += 70;
+        }
+        assert!(wobble.center.is_none(), "wobbling head waits");
+        while wt < 3200 {
+            wobble
+                .observe(
+                    Duration::from_millis(wt),
+                    face_at(offsets[idx % 3], 0.5),
+                    || None,
+                    unit_sample,
+                )
+                .unwrap();
+            idx += 1;
+            wt += 70;
+        }
+        let wc = wobble.center.expect("median fallback after 3s");
+        assert!(wc.yaw.abs() < 1e-4);
+    }
 }

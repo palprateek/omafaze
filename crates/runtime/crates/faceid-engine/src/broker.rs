@@ -200,6 +200,22 @@ fn run_scan(
         return client.emit(&Reply::Verdict(verdict));
     }
 
+    #[cfg(feature = "omafaze-compat")]
+    if mode == Mode::Verify
+        && let Some(uid) = wire::uid_of(user)
+        && policy::password_due(uid, cfg.password_every)
+    {
+        let verdict = Verdict::Unavailable("password-due".into());
+        let state = if service == "omafaze-lock" {
+            "password"
+        } else {
+            "idle"
+        };
+        publish_state(service, user, state, 0.0, cfg);
+        audit(service, user, mode, &verdict, started);
+        return client.emit(&Reply::Verdict(verdict));
+    }
+
     #[cfg(feature = "candidate-scanner")]
     let mut candidate_snapshot: Option<String> = None;
     #[cfg(feature = "candidate-scanner")]

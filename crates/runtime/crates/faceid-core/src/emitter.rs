@@ -350,8 +350,9 @@ pub fn apply(plan: &EmitterPlan) -> Result<String> {
     ))
 }
 
-/// Apply the configured emitter mode before opening the camera. Only an
-/// explicit `emitter=on` writes; `auto` and `off` are read-only.
+/// Apply the configured emitter mode before opening the camera. Generic V4L2
+/// control writes still require explicit `emitter=on`; `auto` and `off` never
+/// touch generic controls.
 pub fn apply_for_capture(info: &CameraInfo, mode: &str) -> Option<String> {
     if mode != "on" || !info.is_ir {
         return None;
@@ -362,6 +363,150 @@ pub fn apply_for_capture(info: &CameraInfo, mode: &str) -> Option<String> {
             eprintln!("faceid: IR emitter: {e}");
             None
         }
+    }
+}
+
+// Linux UVC extension-unit control ioctl (`linux/uvcvideo.h`).
+const UVCIOC_CTRL_QUERY: libc::c_ulong = 0xc010_7521;
+const UVC_SET_CUR: u8 = 0x01;
+const UVC_GET_CUR: u8 = 0x81;
+const UVC_GET_MAX: u8 = 0x83;
+const UVC_GET_LEN: u8 = 0x85;
+
+// Microsoft Windows Hello face-authentication extension unit GUID
+// (`0f3f95dc-2632-4c4e-92c9-a04782f43bc8`, little-endian descriptor layout).
+const MS_FACE_AUTH_GUID: [u8; 16] = [
+    0xdc, 0x95, 0x3f, 0x0f, 0x32, 0x26, 0x4e, 0x4c, 0x92, 0xc9, 0xa0, 0x47, 0x82, 0xf4, 0x3b,
+    0xc8,
+];
+const MS_FACE_AUTH_SELECTOR: u8 = 6;
+const MS_FACE_AUTH_OFF: u8 = 1;
+const MS_FACE_AUTH_PULSE: u8 = 2;
+
+#[repr(C)]
+struct UvcXuControlQuery {
+    unit: u8,
+    selector: u8,
+    query: u8,
+    size: u16,
+    data: *mut u8,
+}
+
+/// Find Microsoft's Windows Hello extension unit id on `want_iface` from raw
+/// USB configuration descriptors. Pure helper for unit tests.
+pub fn microsoft_unit_from_descriptors(descriptors: &[u8], want_iface: u8) -> Option<u8> {
+    let mut iface: Option<u8> = None;
+    let mut at = 0usize;
+    while at + 2 <= descriptors.len() {
+        let len = descriptors[at] as usize;
+        if len < 2 || at + len > descriptors.len() {
+            break;
+        }
+        let desc_type = descriptors[at + 1];
+        if desc_type == 0x04 && len >= 9 {
+            iface = Some(descriptors[at + 2]);
+        } else if iface == Some(want_iface)
+            && desc_type == 0x24
+            && len >= 20
+            && descriptors[at + 2] == 0x06
+            && descriptors[at + 4..at + 20] == MS_FACE_AUTH_GUID
+        {
+            return Some(descriptors[at + 3]);
+        }
+        at += len;
+    }
+    None
+}
+
+/// Flip any Windows Hello face-auth entry that reports `OFF` to `PULSE` when
+/// `max` explicitly advertises pulsed illumination. Returns `true` if `cur`
+/// was modified.
+pub fn patch_face_auth_pulse(cur: &mut [u8], max: &[u8]) -> bool {
+    if cur.len() < 4 || cur.len() != max.len() {
+        return false;
+    }
+    let count = cur[0] as usize;
+    let mut changed = false;
+    let mut at = 1usize;
+    for _ in 0..count {
+        if at + 3 > cur.len() {
+            break;
+        }
+        if cur[at] == max[at]
+            && (cur[at + 1] & MS_FACE_AUTH_OFF) != 0
+            && (max[at + 1] & MS_FACE_AUTH_PULSE) != 0
+        {
+            cur[at + 1] = MS_FACE_AUTH_PULSE;
+            cur[at + 2] = 0;
+            changed = true;
+        }
+        at += 3;
+    }
+    changed
+}
+
+fn xu_query(fd: std::os::fd::RawFd, unit: u8, query: u8, data: &mut [u8]) -> bool {
+    let Ok(size) = u16::try_from(data.len()) else {
+        return false;
+    };
+    let mut q = UvcXuControlQuery {
+        unit,
+        selector: MS_FACE_AUTH_SELECTOR,
+        query,
+        size,
+        data: data.as_mut_ptr(),
+    };
+    // SAFETY: `q` and `data` live for the duration of the ioctl and `size`
+    // matches `data.len()`.
+    unsafe { libc::ioctl(fd, UVCIOC_CTRL_QUERY, &mut q) == 0 }
+}
+
+/// Switch on a Windows Hello camera's pulsed IR illuminator when it starts
+/// with the light off (matches omaFace PR #29). Only touches Microsoft's face
+/// authentication control (selector 6) on the camera's own control interface
+/// when `cur` reports off and `max` advertises pulsed mode. All unsupported
+/// devices and errors are silently ignored.
+pub fn wake_windows_hello(fd: std::os::fd::RawFd, path: &Path) -> bool {
+    let Some(node) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dev_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(node);
+    let dev = Path::new("/sys/class/video4linux")
+        .join(dev_name)
+        .join("device");
+    let Ok(iface_text) = std::fs::read_to_string(dev.join("bInterfaceNumber")) else {
+        return false;
+    };
+    let Ok(want_iface) = u8::from_str_radix(iface_text.trim(), 16) else {
+        return false;
+    };
+    let Ok(descriptors) = std::fs::read(dev.join("../descriptors")) else {
+        return false;
+    };
+    let Some(unit) = microsoft_unit_from_descriptors(&descriptors, want_iface) else {
+        return false;
+    };
+    let mut len = [0u8; 2];
+    if !xu_query(fd, unit, UVC_GET_LEN, &mut len) {
+        return false;
+    }
+    let size = u16::from_le_bytes(len) as usize;
+    if !(4..=256).contains(&size) {
+        return false;
+    }
+    let mut cur = vec![0u8; size];
+    let mut max = vec![0u8; size];
+    if !xu_query(fd, unit, UVC_GET_CUR, &mut cur) || !xu_query(fd, unit, UVC_GET_MAX, &mut max) {
+        return false;
+    }
+    if patch_face_auth_pulse(&mut cur, &max) {
+        xu_query(fd, unit, UVC_SET_CUR, &mut cur)
+    } else {
+        false
     }
 }
 
@@ -478,5 +623,29 @@ mod tests {
             "steady"
         );
         assert_eq!(classify_means(&[20.0, 22.0, 25.0, 28.0, 31.0]), "steady");
+    }
+
+    #[test]
+    fn finds_microsoft_unit_and_patches_off_to_pulse_only() {
+        let mut desc = vec![
+            9, 0x04, 0x00, 0, 0, 0, 0, 0, 0,
+            9, 0x04, 0x02, 0, 0, 0, 0, 0, 0,
+            24, 0x24, 0x06, 0x09,
+        ];
+        desc.extend_from_slice(&MS_FACE_AUTH_GUID);
+        desc.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(microsoft_unit_from_descriptors(&desc, 0), None);
+        assert_eq!(microsoft_unit_from_descriptors(&desc, 2), Some(9));
+
+        let mut cur = [1, 2, MS_FACE_AUTH_OFF, 0];
+        let max = [1, 2, MS_FACE_AUTH_OFF | MS_FACE_AUTH_PULSE, 0];
+        assert!(patch_face_auth_pulse(&mut cur, &max));
+        assert_eq!(cur, [1, 2, MS_FACE_AUTH_PULSE, 0]);
+        assert!(!patch_face_auth_pulse(&mut cur, &max));
+
+        let mut cur2 = [1, 2, MS_FACE_AUTH_OFF, 0];
+        let max_no_pulse = [1, 2, MS_FACE_AUTH_OFF, 0];
+        assert!(!patch_face_auth_pulse(&mut cur2, &max_no_pulse));
+        assert_eq!(cur2, [1, 2, MS_FACE_AUTH_OFF, 0]);
     }
 }

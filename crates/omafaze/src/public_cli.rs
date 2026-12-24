@@ -1,6 +1,7 @@
 //! Omafaze CLI and product workflows.
 //! Derived from `bin/omaface` (MIT, copyright 2026 L0adn9).
 
+mod greeter_ipc;
 mod lifecycle;
 mod mutate;
 mod scan;
@@ -32,7 +33,12 @@ Usage: omafaze <command>
   enable  <place...|all>     use Omafaze for: lock login sudo polkit
   disable <place...|all>     stop using Omafaze there (password only)
   set <key> <value>          attention on|off, confirm on|off, head_turns on|off, ir_enhance on|off, threshold, match_frames,
-                             timeout_{sudo,polkit,lock,login,choose}
+                             timeout_{sudo,polkit,lock,login,choose}, rotate 0|90|180|270,
+                             password_every <days> (0: never), emitter auto|on|off,
+                             greetd_pin on|off, greetd_pin_service <pam>,
+                             device auto|camss|libcamera[:front|back|external|ir]|/dev/videoN
+  apply <rev> <key=value...> atomically apply validated settings if config revision matches
+  pin-ready                  exit 0 when opt-in greetd PIN PAM backend is enabled and configured
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation
   update [--check]           refresh the shell plugin and check for a newer release
@@ -52,10 +58,12 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             Ok(true)
         }
         "ready" => ready(&first),
+        "pin-ready" => Ok(pin_ready()),
         "cameras" => cameras(),
         "emitter" => emitter(),
         "settings" => settings(),
         "test" => scan::test(first == "--json"),
+        "_greeter-sock" => greeter_ipc::run(),
         "choose" => match first.as_ref() {
             "face" => scan::send_choice(b"CHOOSE face\n"),
             "password" => scan::send_choice(b"CHOOSE password\n"),
@@ -88,6 +96,28 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             Ok(()) => return Some(mutate::run(&command, args)),
             Err(e) => Err(e),
         },
+        "apply" => {
+            if args.len() < 3 {
+                Err("usage: omafaze apply <revision> <key=value...>".into())
+            } else {
+                let mut err = None;
+                for pair in &args[2..] {
+                    let s = pair.to_string_lossy();
+                    let Some((k, v)) = s.split_once('=') else {
+                        err = Some(format!("expected key=value, got '{s}'"));
+                        break;
+                    };
+                    if let Err(e) = validate_setting(k, v) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => return Some(mutate::run(&command, args)),
+                }
+            }
+        }
         "add" | "enroll" | "rename" | "remove" => return Some(mutate::run(&command, args)),
         "doctor" => updates::doctor(&first),
         "update" => updates::update(&args[1..]),
@@ -134,6 +164,28 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
             "must be between 0.30 and 0.99",
         ),
         "match_frames" => (in_range(1, 5), "must be 1-5"),
+        "rotate" => (
+            matches!(value, "0" | "90" | "180" | "270"),
+            "must be 0, 90, 180 or 270",
+        ),
+        "password_every" => (
+            digits(value)
+                && (value == "0" || !value.starts_with('0'))
+                && value.parse::<u32>().is_ok_and(|n| n <= 90),
+            "must be 0-90 days (0 disables)",
+        ),
+        "emitter" => (
+            matches!(value, "auto" | "on" | "off"),
+            "must be auto, on or off",
+        ),
+        "greetd_pin_service" => (
+            !value.is_empty()
+                && value.len() <= 32
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "must be 1-32 letters, digits, '-' or '_'",
+        ),
         "timeout_sudo" | "timeout_polkit" | "timeout_lock" | "timeout_login" => {
             (in_range(1, 15), "must be 1-15 seconds")
         }
@@ -144,12 +196,19 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
             matches!(value.len(), 2 | 3) && digits(value),
             "must be 30-300",
         ),
-        "attention" | "confirm" | "rgb_fallback" | "head_turns" | "update_check" | "ir_enhance" => {
-            (matches!(value, "on" | "off"), "must be on or off")
-        }
+        "attention" | "confirm" | "rgb_fallback" | "head_turns" | "update_check"
+        | "ir_enhance" | "greetd_pin" => (matches!(value, "on" | "off"), "must be on or off"),
         "device" => (
-            value == "auto"
-                || value.strip_prefix("/dev/video").is_some_and(digits)
+            matches!(
+                value,
+                "auto"
+                    | "camss"
+                    | "libcamera"
+                    | "libcamera:front"
+                    | "libcamera:back"
+                    | "libcamera:external"
+                    | "libcamera:ir"
+            ) || value.strip_prefix("/dev/video").is_some_and(digits)
                 || ["/dev/v4l/by-id/", "/dev/v4l/by-path/"]
                     .iter()
                     .any(|prefix| {
@@ -160,7 +219,7 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
                                     .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
                         })
                     }),
-            "must be auto or a /dev/video path",
+            "must be auto, camss, libcamera[:front|back|external|ir], or a /dev/video path",
         ),
         _ => return Err(format!("unknown setting '{key}'")),
     };
@@ -266,12 +325,36 @@ fn sddm_set_up() -> bool {
 }
 
 fn greetd_set_up() -> bool {
+    let drop_in = Path::new("/etc/systemd/system/greetd.service.d/50-omafaze.conf").is_file()
+        || Path::new("/etc/systemd/system/greetd.service.d/10-omafaze.conf").is_file();
+    let legacy_cmd = fs::read_to_string("/etc/greetd/config.toml")
+        .is_ok_and(|config| config.contains("/usr/share/omafaze/greetd/greeter"));
+    let run_cfg = Path::new("/run/omafaze/greetd.toml").is_file();
     Path::new("/usr/share/omafaze/greetd/ui/greeter.qml").is_file()
-        && Path::new("/etc/systemd/system/greetd.service.d/10-omafaze.conf").is_file()
+        && drop_in
         && fs::read_to_string("/etc/pam.d/omarchy-login")
             .is_ok_and(|pam| pam.contains("omafaze-pam"))
-        && fs::read_to_string("/etc/greetd/config.toml")
-            .is_ok_and(|config| config.contains("/usr/share/omafaze/greetd/greeter"))
+        && (run_cfg || legacy_cmd)
+}
+
+fn pin_ready() -> bool {
+    let config = fs::read_to_string(CONFIG).unwrap_or_default();
+    if !on(&config, "greetd_pin") {
+        return false;
+    }
+    let service = config_get(&config, "greetd_pin_service", "omafaze-pin");
+    !service.is_empty()
+        && service.len() <= 32
+        && service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && Path::new("/etc/pam.d").join(service).is_file()
+}
+
+pub(super) fn config_revision(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let full = format!("{:x}", Sha256::digest(text.as_bytes()));
+    full[..16].to_owned()
 }
 
 fn login_supported() -> bool {
@@ -519,7 +602,16 @@ struct Status<'a> {
     head_turns: bool,
     ir_enhance: bool,
     update_check: bool,
+    rotate: u16,
+    password_every: u32,
+    password_days_left: Option<u32>,
+    password_due: bool,
+    greetd_pin: bool,
+    greetd_pin_service: String,
+    pin_ready: bool,
+    config_revision: String,
     login_supported: bool,
+    login_manager: &'static str,
     autologin: bool,
     locked_out: bool,
     camera: String,
@@ -557,6 +649,42 @@ fn status(json: bool) -> CliResult {
     let locked_out = locked_out(&engine, native, &user);
     let attention = toggle_default_on(&config, "attention");
     let confirm = toggle_default_on(&config, "confirm");
+    let rotate = config_get(&config, "rotate", "0")
+        .parse::<u16>()
+        .ok()
+        .filter(|r| matches!(r, 90 | 180 | 270))
+        .unwrap_or(0);
+    let password_every = config_get(&config, "password_every", "7")
+        .parse::<u32>()
+        .unwrap_or(7)
+        .min(90);
+    let pw_json: Option<serde_json::Value> = if native {
+        captured(&engine, &["password-status", &user])
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+    } else {
+        None
+    };
+    let password_due = pw_json
+        .as_ref()
+        .and_then(|v| v.get("due"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let password_days_left = pw_json
+        .as_ref()
+        .and_then(|v| v.get("daysLeft"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|d| d as u32);
+    let greetd_pin = on(&config, "greetd_pin");
+    let greetd_pin_service = config_get(&config, "greetd_pin_service", "omafaze-pin").to_owned();
+    let pin_ready = pin_ready();
+    let login_manager = if greetd_in_use() {
+        "greetd"
+    } else if sddm_in_use() {
+        "sddm"
+    } else {
+        "none"
+    };
+    let revision = config_revision(&config);
     if json {
         let camera = probe_text
             .split('\t')
@@ -583,7 +711,16 @@ fn status(json: bool) -> CliResult {
             head_turns: config_get(&config, "head_turns", "off") == "on",
             ir_enhance: config_get(&config, "ir_enhance", "off") == "on",
             update_check: toggle_default_on(&config, "update_check"),
+            rotate,
+            password_every,
+            password_days_left,
+            password_due,
+            greetd_pin,
+            greetd_pin_service,
+            pin_ready,
+            config_revision: revision,
             login_supported,
+            login_manager,
             autologin,
             locked_out,
             camera,
@@ -598,9 +735,14 @@ fn status(json: bool) -> CliResult {
         } else {
             ""
         };
+        let rotated = if rotate != 0 {
+            format!("  (turned {rotate}°)")
+        } else {
+            String::new()
+        };
         println!("Omafaze for {user}");
         println!(
-            "  camera       {}{webcam}",
+            "  camera       {}{webcam}{rotated}",
             match probe {
                 Some(output) if output.status.success() => name.to_owned(),
                 _ if !name.is_empty() => format!("{name}\nnone"),
@@ -647,6 +789,16 @@ fn status(json: bool) -> CliResult {
         };
         println!("  {:<12} {ask}", "ask-first");
         println!("  {:<12} {eyes}", "attention");
+        let pw_text = if password_every == 0 {
+            "never asked for".to_owned()
+        } else if password_due {
+            format!("due now (every {password_every} days; unlock once with your password to reset)")
+        } else if let Some(left) = password_days_left {
+            format!("every {password_every} days ({left} day(s) remaining)")
+        } else {
+            format!("every {password_every} days")
+        };
+        println!("  {:<12} {pw_text}", "password");
         if locked_out {
             println!("  paused after too many failed scans (use your password once to resume)");
         }
@@ -694,15 +846,24 @@ fn emitter() -> CliResult {
         .map(|o| text(&o))
         .unwrap_or_default();
     if output.contains("\"pulsing\"") {
-        println!("IR light: on, pulsing every other frame (normal)");
+        println!("IR light: on, pulsing every other frame (verified)");
         Ok(true)
-    } else if output.contains("\"steady\"") {
-        println!("IR light: on, or the room is bright in infrared (sunlight)");
-        Ok(true)
+    } else if output.contains("\"steady-ambient\"") || output.contains("\"steady\"") {
+        println!(
+            "IR light: steady brightness seen (unverified — daylight or ambient IR can mask an off emitter).\n\
+             Test again in a dimmer room or cover the ambient light. If dark, enable the emitter:\n\
+             \x20   omarchy pkg aur add linux-enable-ir-emitter\n\
+             \x20   sudo XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=\"${{WAYLAND_DISPLAY:-wayland-1}}\" QT_QPA_PLATFORM=wayland linux-enable-ir-emitter configure"
+        );
+        Ok(false)
     } else {
         if output.contains("\"dark\"") {
             println!(
-                "IR light: off. The camera only sees ambient light, so Omafaze will rarely\nfind a face. Many laptops need the light switched on once:\n    omarchy pkg aur add linux-enable-ir-emitter\n    sudo linux-enable-ir-emitter configure"
+                "IR light: off. The camera only sees ambient light, so Omafaze will rarely\n\
+                 find a face. Omafaze wakes Windows Hello emitters automatically on open when\n\
+                 supported; for other laptops:\n\
+                 \x20   omarchy pkg aur add linux-enable-ir-emitter\n\
+                 \x20   sudo XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=\"${{WAYLAND_DISPLAY:-wayland-1}}\" QT_QPA_PLATFORM=wayland linux-enable-ir-emitter configure"
             );
         } else if output.contains("\"busy\"") {
             println!("IR light: camera busy, try again in a moment");
@@ -743,6 +904,14 @@ mod tests {
         for (key, value) in [
             ("threshold", "0.60"),
             ("device", "/dev/v4l/by-id/a:1"),
+            ("device", "libcamera:front"),
+            ("device", "camss"),
+            ("rotate", "90"),
+            ("password_every", "0"),
+            ("password_every", "30"),
+            ("emitter", "off"),
+            ("greetd_pin", "on"),
+            ("greetd_pin_service", "omafaze-pin"),
             ("timeout_choose", "120"),
             ("update_check", "off"),
         ] {
@@ -751,6 +920,12 @@ mod tests {
         for (key, value) in [
             ("threshold", "0.22"),
             ("device", "/dev/video1/other"),
+            ("device", "libcamera:bogus"),
+            ("rotate", "45"),
+            ("password_every", "91"),
+            ("password_every", "07"),
+            ("emitter", "force"),
+            ("greetd_pin_service", "../sudo"),
             ("timeout_choose", "05"),
             ("update_check", "yes"),
         ] {

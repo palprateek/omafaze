@@ -1,8 +1,10 @@
 use faceid_core::{
     camera::{Capture, product_cameras},
+    camss::{self, CamssCapture},
     config::Config,
     dark::{CoverProbe, grid_mean},
     frame::Grey,
+    libcamera::{self, LibcameraCapture},
 };
 use omafaze_original_frame::{Decoder, Format, Frame, Layout};
 use omafaze_original_recognition::Face;
@@ -25,6 +27,10 @@ pub trait Source {
     fn lane(&self) -> Camera;
     fn format(&self) -> Format;
     fn width(&self) -> usize;
+    /// Clockwise rotation in degrees (`0`, `90`, `180`, `270`).
+    fn rotate_degrees(&self) -> u16 {
+        0
+    }
     /// `None` is end of capture, an empty packet is an unusable frame.
     fn next(&mut self, timeout: Duration) -> Result<Option<Packet>, Error>;
     /// Observe a qualified frame after detection. Fixture and RGB sources
@@ -32,17 +38,185 @@ pub trait Source {
     fn meter_frame(&mut self, _frame: &Frame, _face: Option<Face>) {}
 }
 
+pub enum AnyCapture {
+    V4l(V4lCapture),
+    Camss {
+        capture: CamssCapture,
+        rotate: u16,
+    },
+    Libcamera {
+        capture: LibcameraCapture,
+        rotate: u16,
+    },
+}
+
+impl AnyCapture {
+    pub fn size(&self) -> (u32, u32) {
+        let (w, h) = match self {
+            Self::V4l(c) => c.size(),
+            Self::Camss { capture, .. } => (capture.width, capture.height),
+            Self::Libcamera { capture, .. } => (capture.width, capture.height),
+        };
+        if matches!(self.rotate_degrees(), 90 | 270) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Open using the full fallback order: V4L2 IR -> CAMSS IR -> V4L2 webcam
+    /// -> libcamera add-on (IR first, then front; back only when requested).
+    pub fn open(cfg: &Config) -> Result<Self, Error> {
+        if cfg.device == "camss" {
+            let cam = camss::discover().ok_or(Error::NoCamera)?;
+            let capture = CamssCapture::open(&cam).map_err(Error::Camera)?;
+            return Ok(Self::Camss {
+                capture,
+                rotate: cfg.rotate,
+            });
+        }
+        if cfg.device.starts_with("libcamera") {
+            let cams = libcamera::enumerate();
+            let desc = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback)
+                .ok_or(Error::NoCamera)?;
+            let capture = LibcameraCapture::open(desc).map_err(Error::Camera)?;
+            return Ok(Self::Libcamera {
+                capture,
+                rotate: cfg.rotate,
+            });
+        }
+        let v4l = V4lCapture::open(cfg);
+        if let Ok(cap) = v4l {
+            if cap.lane() == Camera::Ir || cfg.device != "auto" {
+                return Ok(Self::V4l(cap));
+            }
+            if let Some(cam) = camss::discover()
+                && let Ok(capture) = CamssCapture::open(&cam)
+            {
+                return Ok(Self::Camss {
+                    capture,
+                    rotate: cfg.rotate,
+                });
+            }
+            return Ok(Self::V4l(cap));
+        }
+        if cfg.device == "auto" {
+            if let Some(cam) = camss::discover() {
+                let capture = CamssCapture::open(&cam).map_err(Error::Camera)?;
+                return Ok(Self::Camss {
+                    capture,
+                    rotate: cfg.rotate,
+                });
+            }
+            let cams = libcamera::enumerate();
+            if let Some(desc) = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback) {
+                let capture = LibcameraCapture::open(desc).map_err(Error::Camera)?;
+                return Ok(Self::Libcamera {
+                    capture,
+                    rotate: cfg.rotate,
+                });
+            }
+        }
+        v4l.map(Self::V4l)
+    }
+}
+
+impl Source for AnyCapture {
+    fn lane(&self) -> Camera {
+        match self {
+            Self::V4l(c) => c.lane(),
+            Self::Camss { .. } => Camera::Ir,
+            Self::Libcamera { capture, .. } => {
+                if capture.is_ir {
+                    Camera::Ir
+                } else {
+                    Camera::Rgb
+                }
+            }
+        }
+    }
+
+    fn format(&self) -> Format {
+        match self {
+            Self::V4l(c) => c.format(),
+            Self::Camss { .. } => Format::Grey,
+            Self::Libcamera { capture, .. } => {
+                if capture.is_ir {
+                    Format::Grey
+                } else {
+                    Format::Xr24
+                }
+            }
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.size().0 as usize
+    }
+
+    fn rotate_degrees(&self) -> u16 {
+        match self {
+            Self::V4l(c) => c.rotate_degrees(),
+            Self::Camss { rotate, .. } | Self::Libcamera { rotate, .. } => *rotate,
+        }
+    }
+
+    fn next(&mut self, timeout: Duration) -> Result<Option<Packet>, Error> {
+        match self {
+            Self::V4l(c) => c.next(timeout),
+            Self::Camss { capture, .. } => {
+                let f = capture.next_frame(timeout).map_err(Error::Camera)?;
+                Ok(Some(Packet {
+                    width: f.width as usize,
+                    height: f.height as usize,
+                    stride: f.stride as usize,
+                    bytes_used: f.bytes.len(),
+                    bytes: f.bytes,
+                }))
+            }
+            Self::Libcamera { capture, .. } => {
+                let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+                let f = capture.next_frame(ms).map_err(Error::Camera)?;
+                let stride = if f.is_grey {
+                    f.width as usize
+                } else {
+                    f.width as usize * 4
+                };
+                Ok(Some(Packet {
+                    width: f.width as usize,
+                    height: f.height as usize,
+                    stride,
+                    bytes_used: f.bytes.len(),
+                    bytes: f.bytes,
+                }))
+            }
+        }
+    }
+
+    fn meter_frame(&mut self, frame: &Frame, face: Option<Face>) {
+        if let Self::V4l(c) = self {
+            c.meter_frame(frame, face);
+        }
+    }
+}
+
 pub struct V4lCapture {
     capture: Capture,
     lane: Camera,
     format: Format,
+    rotate: u16,
     try_metering: bool,
     metering: Option<Exposure>,
 }
 
 impl V4lCapture {
     pub fn size(&self) -> (u32, u32) {
-        self.capture.size()
+        let (w, h) = self.capture.size();
+        if matches!(self.rotate, 90 | 270) {
+            (h, w)
+        } else {
+            (w, h)
+        }
     }
 
     pub fn open(cfg: &Config) -> Result<Self, Error> {
@@ -58,9 +232,11 @@ impl V4lCapture {
         }
         let format = decode_format(lane, camera.fourcc).ok_or(Error::NoCamera)?;
         Ok(Self {
-            capture: Capture::open_product(&camera).map_err(Error::Camera)?,
+            capture: Capture::open_product_with_emitter(&camera, &cfg.emitter)
+                .map_err(Error::Camera)?,
             lane,
             format,
+            rotate: cfg.rotate,
             try_metering: lane == Camera::Ir && cfg.roi_metering,
             metering: None,
         })
@@ -74,6 +250,7 @@ fn decode_format(lane: Camera, fourcc: [u8; 4]) -> Option<Format> {
         (Camera::Ir, b"YUYV") => Some(Format::IrYuyv),
         (Camera::Rgb, b"YUYV") => Some(Format::Yuyv),
         (Camera::Rgb, b"NV12") => Some(Format::Nv12),
+        (Camera::Rgb, b"XR24") => Some(Format::Xr24),
         (Camera::Rgb, b"MJPG") => Some(Format::Mjpeg),
         _ => None,
     }
@@ -87,7 +264,10 @@ impl Source for V4lCapture {
         self.format
     }
     fn width(&self) -> usize {
-        self.capture.size().0 as usize
+        self.size().0 as usize
+    }
+    fn rotate_degrees(&self) -> u16 {
+        self.rotate
     }
 
     fn next(&mut self, timeout: Duration) -> Result<Option<Packet>, Error> {
@@ -164,8 +344,9 @@ impl<S: Source> Frames<S> {
             stride: p.stride,
             format: self.format,
         };
+        let rotate = self.source.rotate_degrees();
         Ok(match self.decoder.decode(layout, &p.bytes, p.bytes_used) {
-            Ok(frame) => Read::Frame(frame),
+            Ok(frame) => Read::Frame(frame.rotate(rotate)),
             Err(_) => Read::Unusable,
         })
     }
@@ -295,6 +476,8 @@ mod tests {
     fn format_mapping_requires_the_selected_lane() {
         assert_eq!(decode_format(Camera::Ir, *b"YUYV"), Some(Format::IrYuyv));
         assert_eq!(decode_format(Camera::Rgb, *b"YUYV"), Some(Format::Yuyv));
+        assert_eq!(decode_format(Camera::Rgb, *b"XR24"), Some(Format::Xr24));
+        assert_eq!(decode_format(Camera::Ir, *b"XR24"), None);
         assert_eq!(decode_format(Camera::Ir, *b"MJPG"), None);
         assert_eq!(decode_format(Camera::Rgb, *b"GREY"), None);
     }

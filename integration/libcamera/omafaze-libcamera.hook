@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = libcamera
+
+[Action]
+Description = Checking Omafaze optional libcamera add-on after libcamera update...
+When = PostTransaction
+Exec = /usr/bin/sh -c 'if [ -x /usr/bin/omafaze ]; then echo "omafaze: libcamera changed; rebuild the optional add-on in /usr/share/omafaze/libcamera if you use a libcamera camera"; fi'

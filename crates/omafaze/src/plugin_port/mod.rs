@@ -19,11 +19,13 @@ type Profile = (String, Vec<FileSpec>);
 #[serde(untagged)]
 enum Patch {
     Exact((String, String)),
+    Range((String, Option<String>, String)),
     Alternatives(Vec<(String, String)>),
 }
 
-const OWN_FILES: [&str; 6] = [
+const OWN_FILES: [&str; 7] = [
     "manifest.json",
+    "BarWidget.qml",
     "FaceGlyph.qml",
     "Settings.qml",
     "EnrollRing.qml",
@@ -106,9 +108,41 @@ fn apply(root: &Path, files: &[FileSpec]) -> Result<Patched, String> {
             .hashes
             .insert(source.clone(), Value::String(digest(&bytes)));
         for (number, patch) in patches.iter().enumerate() {
+            if let Patch::Range((start, end, new)) = patch {
+                let start_count = text.matches(start.as_str()).count();
+                if start_count != 1 {
+                    result.problems.push(format!(
+                        "{source} patch {}: anchor found {start_count}x: {}",
+                        number + 1,
+                        anchor_preview(start)?
+                    ));
+                    continue;
+                }
+                let start_pos = text.find(start.as_str()).expect("checked count == 1");
+                if let Some(end_anchor) = end {
+                    let tail = &text[start_pos + start.len()..];
+                    let end_count = tail.matches(end_anchor.as_str()).count();
+                    if end_count != 1 {
+                        result.problems.push(format!(
+                            "{source} patch {}: end anchor found {end_count}x: {}",
+                            number + 1,
+                            anchor_preview(end_anchor)?
+                        ));
+                        continue;
+                    }
+                    let end_pos = start_pos
+                        + start.len()
+                        + tail.find(end_anchor.as_str()).expect("checked count == 1");
+                    text = format!("{}{new}{}", &text[..start_pos], &text[end_pos..]);
+                } else {
+                    text = format!("{}{new}", &text[..start_pos]);
+                }
+                continue;
+            }
             let alternatives = match patch {
                 Patch::Exact(pair) => std::slice::from_ref(pair),
                 Patch::Alternatives(pairs) => pairs.as_slice(),
+                Patch::Range(_) => unreachable!(),
             };
             let Some(first) = alternatives.first() else {
                 return Err("patch has no anchors".into());

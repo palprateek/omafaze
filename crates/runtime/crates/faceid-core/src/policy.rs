@@ -396,6 +396,79 @@ impl Lockout {
     }
 }
 
+/// Persistent password-reminder timestamps (`/var/lib/omafaze/password/<uid>`).
+/// Because the broker already owns `/var/lib/omafaze`, this needs no extra
+/// sandbox permissions.
+pub fn password_reminder_path(uid: u32) -> PathBuf {
+    PathBuf::from(crate::STATE_DIR)
+        .join("password")
+        .join(uid.to_string())
+}
+
+pub fn note_password_at(dir: &Path, uid: u32, now_s: u64) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(uid.to_string());
+    let tmp = dir.join(format!("{uid}.tmp"));
+    std::fs::write(&tmp, format!("{now_s}\n"))?;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn note_password(uid: u32) -> Result<()> {
+    let dir = PathBuf::from(crate::STATE_DIR).join("password");
+    note_password_at(&dir, uid, now())
+}
+
+/// Returns `true` when `password_every > 0` days have elapsed since the last
+/// recorded password unlock. When no timestamp exists yet (new install or
+/// upgrade) or the clock rolled far backward, starts counting from `now_s` and
+/// returns `false`.
+pub fn password_due_at(dir: &Path, uid: u32, days: u32, now_s: u64) -> bool {
+    if days == 0 {
+        return false;
+    }
+    let path = dir.join(uid.to_string());
+    let last = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if last == 0 || last > now_s.saturating_add(86_400) {
+        let _ = note_password_at(dir, uid, now_s);
+        return false;
+    }
+    now_s.saturating_sub(last) >= u64::from(days) * 86_400
+}
+
+pub fn password_due(uid: u32, days: u32) -> bool {
+    let dir = PathBuf::from(crate::STATE_DIR).join("password");
+    password_due_at(&dir, uid, days, now())
+}
+
+/// Days remaining before the next password reminder (`None` when disabled or
+/// not yet initialized).
+pub fn password_days_left(uid: u32, days: u32) -> Option<u32> {
+    if days == 0 {
+        return None;
+    }
+    let path = password_reminder_path(uid);
+    let last = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())?;
+    let current = now();
+    if last == 0 || last > current.saturating_add(86_400) {
+        return Some(days);
+    }
+    let elapsed = current.saturating_sub(last);
+    let interval = u64::from(days) * 86_400;
+    if elapsed >= interval {
+        Some(0)
+    } else {
+        Some((interval - elapsed).div_ceil(86_400) as u32)
+    }
+}
+
 /// Ask-first consent handed over by the polkit dialog. The QML plugin cannot
 /// reach the PAM helper's socket, so it writes a short-lived file that the
 /// root scanner picks up. The file lives under the scanner's own runtime dir,

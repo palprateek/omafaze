@@ -308,6 +308,8 @@ impl ProductNode {
             PixelFormat::Mjpeg
         } else if allow_colour && self.formats.contains(b"NV12") {
             PixelFormat::Nv12
+        } else if allow_colour && self.formats.contains(b"XR24") {
+            PixelFormat::Xr24
         } else {
             return None;
         };
@@ -433,16 +435,58 @@ fn product_select(nodes: &[ProductNode], allow_colour: bool) -> Option<&ProductN
         return None;
     }
     let mut nv12 = None;
+    let mut xr24 = None;
     for node in nodes {
         match node.format(true) {
             Some((PixelFormat::Nv12, _, _)) => {
                 nv12.get_or_insert(node);
             }
+            Some((PixelFormat::Xr24, _, _)) => {
+                xr24.get_or_insert(node);
+            }
             Some(_) => return Some(node),
             None => {}
         }
     }
-    nv12
+    nv12.or(xr24)
+}
+
+/// Which device-access profile the selected camera needs (`"v4l2"`, `"media"`,
+/// `"libcamera"`, or `"none"`). Used by `camera-access` to scope systemd
+/// `DeviceAllow` drop-ins to `omafaze-scan@.service` only when required.
+pub fn product_backend(cfg: &Config) -> &'static str {
+    if cfg.device == "camss" {
+        return if crate::camss::discover().is_some() {
+            "media"
+        } else {
+            "none"
+        };
+    }
+    if cfg.device.starts_with("libcamera") {
+        let cams = crate::libcamera::enumerate();
+        return if crate::libcamera::select(&cams, &cfg.device, cfg.rgb_fallback).is_some() {
+            "libcamera"
+        } else {
+            "none"
+        };
+    }
+    let (_, v4l) = product_cameras(cfg, false);
+    if v4l.as_ref().is_some_and(|c| c.info.is_ir) {
+        return "v4l2";
+    }
+    if cfg.device == "auto" && crate::camss::discover().is_some() {
+        return "media";
+    }
+    if v4l.is_some() {
+        return "v4l2";
+    }
+    if cfg.device == "auto" {
+        let cams = crate::libcamera::enumerate();
+        if crate::libcamera::select(&cams, &cfg.device, cfg.rgb_fallback).is_some() {
+            return "libcamera";
+        }
+    }
+    "none"
 }
 
 /// Inspect the product's `/dev/video0..63` list without starting capture or
@@ -552,6 +596,28 @@ impl Capture {
     /// Negotiate the listed format exactly. No emitter or metering writes.
     pub fn open_product(camera: &ProductCamera) -> Result<Self> {
         Self::open_inner(&camera.info, camera.size, true)
+    }
+
+    /// Negotiate the listed format and, for IR cameras when `emitter_mode` is
+    /// not `"off"`, wake Microsoft's Windows Hello pulsed IR light if it
+    /// starts off.
+    pub fn open_product_with_emitter(camera: &ProductCamera, emitter_mode: &str) -> Result<Self> {
+        let cap = Self::open_inner(&camera.info, camera.size, true)?;
+        if camera.info.is_ir
+            && emitter_mode != "off"
+            && let Some(fd) = cap.raw_fd()
+        {
+            let _ = crate::emitter::wake_windows_hello(fd, &camera.info.path);
+        }
+        Ok(cap)
+    }
+
+    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        match &self.source {
+            Source::Device { _device, .. } => Some(_device.handle().fd()),
+            #[cfg(feature = "test-hooks")]
+            Source::Fake(_) => None,
+        }
     }
 
     fn open_inner(info: &CameraInfo, size: (u32, u32), product: bool) -> Result<Self> {
@@ -789,6 +855,7 @@ fn product_frame_is_complete(
         PixelFormat::Grey8 => (width, height),
         PixelFormat::Grey16LE | PixelFormat::Yuyv => (2 * width, height),
         PixelFormat::Nv12 => (width, height + height / 2),
+        PixelFormat::Xr24 => (4 * width, height),
         _ => return false,
     };
     let stride = if stride == 0 { row } else { u64::from(stride) };
@@ -887,6 +954,28 @@ mod tests {
         assert_eq!(nodes[0].format(true), Some((PixelFormat::Nv12, false, 0)));
         assert!(!node(6, "IR Product: IR Stream", &[*b"MJPG"]).is_ir_candidate());
         assert!(node(7, "Ordinary", &[*b"Y800"]).format(true).is_none());
+        let xr = node(8, "Libcamera: XR24", &[*b"XR24"]);
+        assert_eq!(xr.format(true), Some((PixelFormat::Xr24, false, 0)));
+        assert_eq!(xr.format(false), None);
+        assert_eq!(
+            product_select(&[nodes[0].clone_for_test(), xr.clone_for_test()], true)
+                .map(|n| &n.path),
+            Some(&nodes[0].path)
+        );
+        assert_eq!(
+            product_select(&[xr], true).map(|n| n.path.as_path()),
+            Some(Path::new("/dev/video8"))
+        );
+    }
+
+    impl ProductNode {
+        fn clone_for_test(&self) -> Self {
+            Self {
+                path: self.path.clone(),
+                card: self.card.clone(),
+                formats: self.formats.clone(),
+            }
+        }
     }
 
     #[test]
@@ -915,6 +1004,8 @@ mod tests {
         assert!(!product_frame_is_complete(PixelFormat::Yuyv, 4, 2, 0, 15));
         assert!(product_frame_is_complete(PixelFormat::Nv12, 4, 2, 8, 20));
         assert!(!product_frame_is_complete(PixelFormat::Nv12, 4, 2, 8, 19));
+        assert!(product_frame_is_complete(PixelFormat::Xr24, 4, 2, 16, 32));
+        assert!(!product_frame_is_complete(PixelFormat::Xr24, 4, 2, 16, 31));
         assert!(!product_frame_is_complete(PixelFormat::Grey8, 4, 2, 3, 8));
     }
 }

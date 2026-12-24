@@ -23,6 +23,7 @@ enum PublicRequest {
     },
     UnknownService(String),
     Metadata(String),
+    Ready(String),
     Choose(Choice),
     Reset,
 }
@@ -32,6 +33,7 @@ fn request(line: &str) -> std::result::Result<PublicRequest, &'static str> {
         ["CHOOSE", "face"] => Ok(PublicRequest::Choose(Choice::Face)),
         ["CHOOSE", "password"] => Ok(PublicRequest::Choose(Choice::Password)),
         ["RESET"] => Ok(PublicRequest::Reset),
+        ["READY", user] if valid_user(user) => Ok(PublicRequest::Ready((*user).into())),
         ["META", user] if valid_user(user) => Ok(PublicRequest::Metadata((*user).into())),
         ["VERIFY", user, service] if valid_user(user) => match *service {
             "omafaze-lock" | "sddm" | "omarchy-login" | "sudo" | "polkit-1" | "omafaze-test" => {
@@ -66,6 +68,22 @@ pub(super) fn serve() -> Result<i32> {
         Ok(PublicRequest::UnknownService(user)) => verify_peer(peer, &user, false)
             .err()
             .unwrap_or("disabled unknown-service"),
+        Ok(PublicRequest::Ready(user)) => match verify_ready_peer(peer, &user) {
+            Ok(uid) => {
+                let cfg = Config::load(config_path()).unwrap_or_default();
+                let has_face = crate::candidate_gallery::load(&cfg, &user)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let ready = cfg.login
+                    && has_face
+                    && !policy::password_due(uid, cfg.password_every)
+                    && !Lockout::load(&user).paused(&cfg);
+                client.emit_line(if ready { "RESULT ok" } else { "RESULT no" })?;
+                return Ok(0);
+            }
+            Err(reason) => reason,
+        },
         Ok(PublicRequest::Metadata(user)) => match verify_peer(peer, &user, false) {
             Ok(_) => {
                 let data = crate::product_gallery::metadata(&user)?;
@@ -112,6 +130,7 @@ pub(super) fn serve() -> Result<i32> {
         Ok(PublicRequest::Reset) => match active_peer(peer, &SystemSessions) {
             Ok(uid) => match policy::user_of_uid(uid) {
                 Some(user) if Lockout::clear_locked(&user).is_ok() => {
+                    let _ = policy::note_password(uid);
                     policy::audit("reset", &user, "reset", "ok", started.elapsed().as_millis());
                     "ok"
                 }
@@ -127,6 +146,17 @@ pub(super) fn serve() -> Result<i32> {
 
 fn privileged(service: &str) -> bool {
     matches!(service, "sudo" | "polkit-1" | "sddm" | "omarchy-login")
+}
+
+fn verify_ready_peer(peer: Option<u32>, user: &str) -> std::result::Result<u32, &'static str> {
+    let peer = peer.ok_or("error no-peer")?;
+    let uid = wire::uid_of(user).ok_or("error unknown-user")?;
+    let is_greeter = wire::uid_of("greeter").is_some_and(|g| g == peer);
+    if peer == 0 || peer == uid || is_greeter {
+        Ok(uid)
+    } else {
+        Err("denied peer")
+    }
 }
 
 fn verify_peer(
@@ -387,11 +417,22 @@ impl ClientChannel {
                 width,
                 attention,
                 live,
+                streak,
+                needed,
+                min_width,
+                threshold,
+                edge,
+                crowd,
+                held,
             }) if self.diagnostic => {
                 return self.emit_line(&format!(
-                    "SCORE {:.3} width {width} attention {attention} live {:.2}",
+                    "SCORE {:.3} width {width} attention {attention} live {:.2} streak {streak}/{needed} min_width {min_width} threshold {:.2} edge {} crowd {} held {}",
                     f64::from(*score) / 1000.0,
-                    f64::from(*live) / 1000.0
+                    f64::from(*live) / 1000.0,
+                    f64::from(*threshold) / 1000.0,
+                    u8::from(*edge),
+                    u8::from(*crowd),
+                    u8::from(*held),
                 ));
             }
             Reply::Status(

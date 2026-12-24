@@ -77,7 +77,21 @@ pub struct Config {
     /// on the equalised current frame. Off by default; thresholds,
     /// attention and liveness are untouched either way.
     pub ir_enhance: bool,
-    /// `auto` or an explicit `/dev/v4l/by-id/...` stable path.
+    /// Clockwise rotation in degrees (`0`, `90`, `180`, or `270`) applied to
+    /// decoded frames for cameras mounted sideways or upside down.
+    pub rotate: u16,
+    /// Days between password reminders (`0` disables, max `90`). After this
+    /// many days without a password unlock, Omafaze steps aside once so the
+    /// user does not forget their password.
+    pub password_every: u32,
+    /// Offer an optional, separate PAM-backed PIN fallback on the Omarchy
+    /// `greetd` login screen alongside face sign-in and password.
+    pub greetd_pin: bool,
+    /// PAM service name used when `greetd_pin=on`. Never reads an unrelated
+    /// lock-screen PIN file.
+    pub greetd_pin_service: String,
+    /// `auto`, `camss`, `libcamera[:front|back|external|ir]`, or an explicit
+    /// `/dev/v4l/by-id/...` / `/dev/videoN` path.
     pub device: String,
     /// `auto` (never write), `on` (enable a recognised IR emitter control
     /// before scanning) or `off`.
@@ -161,6 +175,10 @@ impl Default for Config {
             rgb_pad_threshold: 0.85,
             head_turns: false,
             ir_enhance: false,
+            rotate: 0,
+            password_every: 7,
+            greetd_pin: false,
+            greetd_pin_service: "omafaze-pin".into(),
             device: "auto".into(),
             emitter: "auto".into(),
             roi_metering: true,
@@ -256,6 +274,10 @@ impl Config {
                 "rgb_pad_threshold" => cfg.rgb_pad_threshold = number(raw, key)?,
                 "head_turns" => cfg.head_turns = onoff(raw, key)?,
                 "ir_enhance" => cfg.ir_enhance = onoff(raw, key)?,
+                "rotate" => cfg.rotate = number(raw, key)?,
+                "password_every" => cfg.password_every = number(raw, key)?,
+                "greetd_pin" => cfg.greetd_pin = onoff(raw, key)?,
+                "greetd_pin_service" => cfg.greetd_pin_service = raw.to_string(),
                 "device" => cfg.device = raw.to_string(),
                 "emitter" => cfg.emitter = raw.to_string(),
                 "roi_metering" => cfg.roi_metering = onoff(raw, key)?,
@@ -276,7 +298,13 @@ impl Config {
             cfg.require_session = true;
             cfg.rgb_pad = true;
             cfg.rgb_pad_threshold = cfg.rgb_pad_threshold.max(0.85);
-            cfg.emitter = "auto".into();
+            if !matches!(cfg.emitter.as_str(), "auto" | "on" | "off") {
+                cfg.emitter = "auto".into();
+            }
+            if !matches!(cfg.rotate, 0 | 90 | 180 | 270) {
+                cfg.rotate = 0;
+            }
+            cfg.password_every = cfg.password_every.min(90);
             cfg.threshold = cfg.threshold.clamp(0.30, 0.95);
             cfg.threshold_rgb = cfg.threshold_rgb.clamp(0.30, 0.95);
             cfg.threshold_sudo = cfg.threshold_sudo.max(cfg.threshold);
@@ -339,9 +367,20 @@ impl Config {
         if self.lockout_s > 86_400 {
             return Err(Error::Config("lockout must be <= 86400".into()));
         }
-        if self.device != "auto" && !self.device.starts_with("/dev/") {
+        if !matches!(self.rotate, 0 | 90 | 180 | 270) {
+            return Err(Error::Config("rotate must be 0, 90, 180 or 270".into()));
+        }
+        if self.password_every > 90 {
+            return Err(Error::Config("password_every must be 0..=90 days".into()));
+        }
+        if !valid_pam_service(&self.greetd_pin_service) {
             return Err(Error::Config(
-                "device must be 'auto' or an absolute /dev path".into(),
+                "greetd_pin_service must be 1..=32 ASCII letters, digits, '-' or '_'".into(),
+            ));
+        }
+        if !valid_device(&self.device) {
+            return Err(Error::Config(
+                "device must be 'auto', 'camss', 'libcamera[:front|back|external|ir]' or an absolute /dev path".into(),
             ));
         }
         if !matches!(self.emitter.as_str(), "auto" | "on" | "off") {
@@ -452,6 +491,10 @@ impl Config {
             "rgb_pad_threshold" => self.rgb_pad_threshold = number(value, key)?,
             "head_turns" => self.head_turns = onoff(value, key)?,
             "ir_enhance" => self.ir_enhance = onoff(value, key)?,
+            "rotate" => self.rotate = patch.rotate,
+            "password_every" => self.password_every = patch.password_every,
+            "greetd_pin" => self.greetd_pin = onoff(value, key)?,
+            "greetd_pin_service" => self.greetd_pin_service = value.to_string(),
             "device" => self.device = value.to_string(),
             "emitter" => self.emitter = value.to_string(),
             "roi_metering" => self.roi_metering = onoff(value, key)?,
@@ -516,6 +559,10 @@ impl Config {
         line!("rgb_pad_threshold", self.rgb_pad_threshold);
         line!("head_turns", if self.head_turns { "on" } else { "off" });
         line!("ir_enhance", if self.ir_enhance { "on" } else { "off" });
+        line!("rotate", self.rotate);
+        line!("password_every", self.password_every);
+        line!("greetd_pin", if self.greetd_pin { "on" } else { "off" });
+        line!("greetd_pin_service", self.greetd_pin_service);
         line!("device", self.device);
         line!("emitter", self.emitter);
         line!("roi_metering", if self.roi_metering { "on" } else { "off" });
@@ -550,6 +597,27 @@ impl Config {
         std::fs::rename(tmp, path)?;
         Ok(())
     }
+}
+
+fn valid_device(value: &str) -> bool {
+    matches!(
+        value,
+        "auto"
+            | "camss"
+            | "libcamera"
+            | "libcamera:front"
+            | "libcamera:back"
+            | "libcamera:external"
+            | "libcamera:ir"
+    ) || value.starts_with("/dev/")
+}
+
+fn valid_pam_service(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -696,8 +764,20 @@ mod tests {
         assert!(c.needs_confirmation("polkit-1", false));
         assert!(c.attention_strict && c.require_session && c.rgb_pad);
         assert_eq!(c.rgb_pad_threshold, 0.85);
-        assert_eq!(c.emitter, "auto");
+        assert_eq!(c.emitter, "on");
         assert_eq!(c.threshold_for("polkit-1", true), 0.93);
+        let off = Config::parse_impl("emitter=off\nrotate=90\npassword_every=14\n", true).unwrap();
+        assert_eq!(off.emitter, "off");
+        assert_eq!(off.rotate, 90);
+        assert_eq!(off.password_every, 14);
+        assert!(Config::parse_impl("rotate=45\n", true).is_ok());
+        assert_eq!(Config::parse_impl("rotate=45\n", true).unwrap().rotate, 0);
+        assert_eq!(
+            Config::parse_impl("password_every=365\n", true)
+                .unwrap()
+                .password_every,
+            90
+        );
     }
 
     #[test]

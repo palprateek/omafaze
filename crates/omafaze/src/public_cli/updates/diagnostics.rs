@@ -290,13 +290,34 @@ fn camera_health(
             .as_ref()
             .map(text)
             .unwrap_or_default();
-        if light.contains("\"pulsing\"") || light.contains("\"steady\"") {
-            report.ok("IR light comes on");
+        if light.contains("\"pulsing\"") {
+            report.ok("IR light comes on (pulsing verified)");
+        } else if light.contains("\"steady-ambient\"") || light.contains("\"steady\"") {
+            report.warn("IR light steady brightness only (daylight can mask an off emitter; run omafaze emitter in a dimmer room)");
         } else if light.contains("\"dark\"") {
             report.warn("IR light stays off: omafaze emitter (says how to switch it on)");
         } else {
             report.warn("IR light not checked (camera busy)");
         }
+    }
+    let backend = tsv(&probe, 5);
+    let dropin = Path::new("/etc/systemd/system/omafaze-scan@.service.d/50-camera.conf");
+    match backend {
+        "media" | "libcamera" => {
+            report.check(
+                dropin.is_file(),
+                &format!("scanner media access drop-in configured ({backend})"),
+                "scanner media access drop-in missing: omafaze setup",
+            );
+        }
+        _ => {
+            if dropin.is_file() {
+                report.warn("extra scanner media drop-in present though camera uses V4L2 only: omafaze setup");
+            }
+        }
+    }
+    if Path::new("/usr/lib/omafaze/libomafaze_libcamera.so").is_file() && backend == "libcamera" {
+        report.ok("optional libcamera add-on loaded");
     }
 }
 

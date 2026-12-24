@@ -1,0 +1,13 @@
+# Example PAM stack for opt-in greetd PIN fallback (issue #28).
+# Install your own credential backend (e.g. pam_pwdfile or an Omarchy PIN
+# module) to /etc/pam.d/omafaze-pin with proper hashing and faillock rate
+# limiting, then enable with:
+#   omafaze set greetd_pin on
+#
+# Omafaze NEVER reads an unrelated lock-screen PIN file automatically and
+# keeps full account-password fallback enabled.
+#%PAM-1.0
+auth       required   pam_faillock.so preauth silent deny=5 unlock_time=300
+auth       required   pam_pwdfile.so pwdfile /etc/omafaze/pin.passwd
+auth       [default=die] pam_faillock.so authfail deny=5 unlock_time=300
+account    required   pam_faillock.so

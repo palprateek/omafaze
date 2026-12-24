@@ -1,6 +1,6 @@
 # Build and verify the Arch package
 
-Build as an ordinary user on x86_64 Arch Linux. Install `base-devel`, `rust`
+Build as an ordinary user on Arch Linux (`x86_64` or `aarch64`). Install `base-devel`, `rust`
 (or use a compatible rustup toolchain), `clang`, `desktop-file-utils`,
 `libxml2`, and `curl`. The package declares its runtime dependencies,
 including `onnxruntime-cpu`. To install missing dependencies separately, use
@@ -29,7 +29,7 @@ work=$(mktemp -d)
 cp packaging/PKGBUILD "$work/"
 BUILDDIR="$work/build" PKGDEST="$work" makepkg -D "$work" --nosign
 
-package="$work/omafaze-0.1.0-15-x86_64.pkg.tar.zst"
+package="$work/omafaze-0.1.0-16-x86_64.pkg.tar.zst"
 pacman -Qip "$package"
 check=$(mktemp -d)
 bsdtar -xf "$package" -C "$check" usr

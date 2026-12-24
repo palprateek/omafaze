@@ -9,7 +9,7 @@ mod terminal;
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use zeroize::Zeroize;
 
 const SOCKET: &str = "/run/omafaze.sock";
+const GREETER_HANDSHAKE: Duration = Duration::from_millis(250);
 const SCAN_TIME: Duration = Duration::from_secs(20);
 const CHOOSE_TIME: Duration = Duration::from_secs(125);
 const HARD_TIME: Duration = Duration::from_secs(210);
@@ -80,11 +81,33 @@ fn verify() -> Option<bool> {
     if !valid_user(&user)
         || env::var_os("PAM_TYPE").is_some_and(|kind| kind != "auth")
         || remote()
-        || (lane == Lane::Login && password_was_typed(&io::stdin())?)
         || cancel.load(Ordering::Relaxed)
     {
         return Some(false);
     }
+
+    // On greetd (`omarchy-login`), consult the greeter's private intent socket
+    // (PR #26 design): if the socket exists, it must reply with a one-shot
+    // `FACE` within 250 ms and can send `CANCEL` immediately on any keypress.
+    // If absent (stock greeter or legacy flow), fall back cleanly to checking
+    // `expose_authtok` in ~1 ms without hanging.
+    let mut greeter = if service == "omarchy-login" {
+        match connect_greeter(&cancel) {
+            GreeterIntent::StartFace(sock) => Some(sock),
+            GreeterIntent::Skip => return Some(false),
+            GreeterIntent::NoSocket => {
+                if password_was_typed(&io::stdin())? {
+                    return Some(false);
+                }
+                None
+            }
+        }
+    } else {
+        if lane == Lane::Login && password_was_typed(&io::stdin())? {
+            return Some(false);
+        }
+        None
+    };
 
     let mut stream = connect_root().ok()?;
     let mut tty = if consented {
@@ -98,9 +121,12 @@ fn verify() -> Option<bool> {
         return Some(false);
     }
     writeln!(stream, "VERIFY {user} {service}").ok()?;
-    let accepted = wait_for_result(stream, lane, tty.as_ref(), &cancel)?;
+    let accepted = wait_for_result(stream, lane, tty.as_ref(), greeter.as_mut(), &cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Some(false);
+    }
+    if accepted && lane == Lane::Login && service == "omarchy-login" {
+        reset_faillock(&user);
     }
     if accepted && let Some(tty) = tty.as_mut() {
         // If the password prompt will not run, typed-ahead input must not be
@@ -108,6 +134,85 @@ fn verify() -> Option<bool> {
         tty.discard_input().ok()?;
     }
     Some(accepted)
+}
+
+enum GreeterIntent {
+    NoSocket,
+    Skip,
+    StartFace(UnixStream),
+}
+
+fn greeter_uid() -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut cols = line.split(':');
+        if cols.next() == Some("greeter") {
+            let _ = cols.next()?;
+            return cols.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn connect_greeter(cancel: &AtomicBool) -> GreeterIntent {
+    let Some(uid) = greeter_uid() else {
+        return GreeterIntent::NoSocket;
+    };
+    let path = format!("/run/user/{uid}/omafaze-login.sock");
+    let Ok(addr) = SocketAddrUnix::new(&path) else {
+        return GreeterIntent::NoSocket;
+    };
+    let Ok(fd) = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    ) else {
+        return GreeterIntent::NoSocket;
+    };
+    let _ = set_socket_timeout(&fd, Timeout::Send, Some(GREETER_HANDSHAKE));
+    let _ = set_socket_timeout(&fd, Timeout::Recv, Some(GREETER_HANDSHAKE));
+    if connect(&fd, &addr).is_err() {
+        return GreeterIntent::NoSocket;
+    }
+    let Ok(cred) = socket_peercred(&fd) else {
+        return GreeterIntent::Skip;
+    };
+    if cred.uid.as_raw() != uid {
+        return GreeterIntent::Skip;
+    }
+    let stream = UnixStream::from(fd);
+    let _ = stream.set_nonblocking(false);
+    let Ok(cloned) = stream.try_clone() else {
+        return GreeterIntent::Skip;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut line = Vec::with_capacity(64);
+    if read_line(
+        &mut reader,
+        &mut line,
+        Instant::now() + GREETER_HANDSHAKE,
+        cancel,
+    )
+    .is_none()
+    {
+        return GreeterIntent::Skip;
+    }
+    if line == b"FACE" {
+        let _ = stream.set_nonblocking(true);
+        GreeterIntent::StartFace(stream)
+    } else {
+        GreeterIntent::Skip
+    }
+}
+
+fn reset_faillock(user: &str) {
+    let _ = Command::new("/usr/bin/faillock")
+        .args(["--user", user, "--reset"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn valid_user(user: &str) -> bool {
@@ -208,10 +313,21 @@ fn check_root_peer(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
     Ok(())
 }
 
+fn greeter_cancelled(sock: &mut UnixStream) -> bool {
+    let mut buf = [0u8; 64];
+    match sock.read(&mut buf) {
+        Ok(0) => true,
+        Ok(n) => buf[..n].windows(6).any(|w| w == b"CANCEL"),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    }
+}
+
 fn wait_for_result(
     stream: UnixStream,
     lane: Lane,
     tty: Option<&terminal::Quiet>,
+    mut greeter: Option<&mut UnixStream>,
     cancel: &AtomicBool,
 ) -> Option<bool> {
     let mut reader = BufReader::new(stream);
@@ -222,7 +338,23 @@ fn wait_for_result(
     let mut showed_attention = false;
     let mut showed_nomatch = false;
     loop {
-        read_line(&mut reader, &mut line, deadline.min(hard), cancel)?;
+        if let Some(g) = greeter.as_deref_mut()
+            && greeter_cancelled(g)
+        {
+            let _ = reader.get_mut().write_all(b"CANCEL\n");
+            return Some(false);
+        }
+        read_line_with_greeter(
+            &mut reader,
+            &mut line,
+            deadline.min(hard),
+            greeter.as_deref_mut(),
+            cancel,
+        )?;
+        if let Some(g) = greeter.as_deref_mut() {
+            let _ = g.write_all(&line);
+            let _ = g.write_all(b"\n");
+        }
         if let Some(result) = line.strip_prefix(b"RESULT ") {
             let accepted = result == b"ok";
             if let Some(tty) = tty {
@@ -281,16 +413,52 @@ fn read_line(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Option<()> {
+    read_line_with_greeter(reader, line, deadline, None, cancel)
+}
+
+fn read_line_with_greeter(
+    reader: &mut BufReader<UnixStream>,
+    line: &mut Vec<u8>,
+    deadline: Instant,
+    mut greeter: Option<&mut UnixStream>,
+    cancel: &AtomicBool,
+) -> Option<()> {
     line.clear();
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
+        if let Some(g) = greeter.as_deref_mut()
+            && greeter_cancelled(g)
+        {
+            let _ = reader.get_mut().write_all(b"CANCEL\n");
+            return None;
+        }
         if reader.buffer().is_empty() {
-            let mut events = [PollFd::new(reader.get_ref(), PollFlags::IN)];
-            let tick = Timespec::try_from(left.min(Duration::from_millis(150))).ok()?;
-            match poll(&mut events, Some(&tick)) {
+            let tick = Timespec::try_from(left.min(Duration::from_millis(100))).ok()?;
+            let poll_res = if let Some(g) = greeter.as_deref() {
+                let mut events = [
+                    PollFd::new(reader.get_ref(), PollFlags::IN),
+                    PollFd::new(g, PollFlags::IN),
+                ];
+                let r = poll(&mut events, Some(&tick));
+                if r.is_ok()
+                    && events[1]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                    && let Some(gm) = greeter.as_deref_mut()
+                    && greeter_cancelled(gm)
+                {
+                    let _ = reader.get_mut().write_all(b"CANCEL\n");
+                    return None;
+                }
+                r
+            } else {
+                let mut events = [PollFd::new(reader.get_ref(), PollFlags::IN)];
+                poll(&mut events, Some(&tick))
+            };
+            match poll_res {
                 Ok(0) | Err(rustix::io::Errno::INTR) => continue,
                 Ok(_) => {}
                 Err(_) => return None,
@@ -352,7 +520,7 @@ mod tests {
         peer.write_all(&vec![b'x'; MAX_LINE + 1])?;
         peer.write_all(b"\nRESULT ok\n")?;
         assert_ne!(
-            wait_for_result(client, Lane::Lock, None, &AtomicBool::new(false)),
+            wait_for_result(client, Lane::Lock, None, None, &AtomicBool::new(false)),
             Some(true)
         );
         Ok(())
@@ -363,9 +531,29 @@ mod tests {
         let (client, mut peer) = UnixStream::pair()?;
         peer.write_all(b"RESULT ok\n")?;
         assert_ne!(
-            wait_for_result(client, Lane::Lock, None, &AtomicBool::new(true)),
+            wait_for_result(client, Lane::Lock, None, None, &AtomicBool::new(true)),
             Some(true)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn greeter_cancel_aborts_active_scan_immediately() -> io::Result<()> {
+        let (client, mut broker) = UnixStream::pair()?;
+        let (mut pam_greeter, mut greeter_peer) = UnixStream::pair()?;
+        pam_greeter.set_nonblocking(true)?;
+        greeter_peer.write_all(b"CANCEL\n")?;
+        let res = wait_for_result(
+            client,
+            Lane::Login,
+            None,
+            Some(&mut pam_greeter),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(res, Some(false));
+        let mut msg = [0u8; 7];
+        broker.read_exact(&mut msg)?;
+        assert_eq!(&msg, b"CANCEL\n");
         Ok(())
     }
 }

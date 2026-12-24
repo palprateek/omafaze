@@ -29,3 +29,16 @@ redistributed:
     https://github.com/yakhyo/gaze-estimation, MIT License.
 
 OpenCV (https://opencv.org), Apache License 2.0, used as a system library.
+
+Additional designs and hardware support ported from omaFace (MIT License,
+Copyright (c) 2026 L0adn9 and contributors):
+  - Windows Hello Microsoft UVC extension-unit IR illuminator wake-up (PR #29,
+    Arthurdw).
+  - Optional libcamera add-on architecture and Surface IPU3 1280x960 streaming
+    workaround (PR #25, Umer Nazir; add-on split by L0adn9).
+  - Snapdragon qcom-camss IR media-pipeline discovery and routing (PR #27,
+    Alfonso Vega).
+  - Omarchy 4.6 slim polkit island, password reminder, camera rotation, and
+    upward/steady-center enrollment calibration (L0adn9).
+  - greetd drop-in wrapper and instant-cancel socket protocol design (PR #26,
+    grierj).

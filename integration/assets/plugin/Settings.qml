@@ -29,6 +29,7 @@ Item {
 
   property string testState: "idle"
   property string testText: ""
+  property string testDetail: ""
   // Set while the window waits for the camera to be released before it goes.
   property bool closing: false
   // Index of the appearance whose name is being edited, or -1.
@@ -39,6 +40,18 @@ Item {
   property color foreground: Commons.Color.menu.text
   property color accent: Commons.Color.accent
   property color errorColor: Commons.Color.urgent
+  // Keep status accents legible on muted or monochrome themes (6:1 contrast
+  // target from omaFace PR #7); otherwise fall back to full foreground text.
+  function luminance(c) {
+    function chan(v) { return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+    return 0.2126 * chan(c.r) + 0.7152 * chan(c.g) + 0.0722 * chan(c.b)
+  }
+  function contrastRatio(a, b) {
+    var la = luminance(a), lb = luminance(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+  readonly property color statusAccent: contrastRatio(accent, background) >= 6.0 ? accent : foreground
+  readonly property color statusError: contrastRatio(errorColor, background) >= 6.0 ? errorColor : foreground
   property var borderSpec: Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
   readonly property int pad: Style.spacing.panelPadding
   readonly property int cardWidth: Math.min(Style.space(380), panel.width - Style.gapsOut * 2)
@@ -54,7 +67,7 @@ Item {
   readonly property bool webcam: status.cameraKind === "webcam"
   readonly property var places: status.places || ({})
   readonly property bool authPending: actionProc.running || (enrollProc.running && enrollPhase === "auth")
-  // Login is only offered where the installer found SDDM as the login manager.
+  // Login is offered when greetd or SDDM is active.
   readonly property var visiblePlaceRows: placeRows.filter(function(row) {
     return row.key !== "login" || status.loginSupported !== false
   })
@@ -75,7 +88,10 @@ Item {
   }
 
   function placeDetail(row) {
-    if (row.key === "login" && status.autologin === true) return "Skipped: SDDM signs you in automatically"
+    if (row.key === "login" && status.autologin === true) {
+      var mgr = status.loginManager === "greetd" ? "greetd" : (status.loginManager === "sddm" ? "SDDM" : "Your login manager")
+      return "Skipped: " + mgr + " signs you in automatically"
+    }
     return webcam && status.headTurns === true ? row.webcam : row.ir
   }
 
@@ -141,6 +157,7 @@ Item {
     if (testProc.running) return
     testState = "scanning"
     testText = "Look at the screen…"
+    testDetail = ""
     view = "test"
     testProc.running = true
   }
@@ -206,6 +223,16 @@ Item {
       else if (ev.state === "turn-left") testText = "\u2190  Turn your head left"
       else if (ev.state === "turn-right") testText = "Turn your head right  \u2192"
       else if (ev.state === "turn-back") testText = "Face the camera again"
+    } else if (ev.type === "score") {
+      var parts = []
+      if (typeof ev.score === "number") parts.push("score " + ev.score.toFixed(3) + (ev.threshold ? " / " + ev.threshold.toFixed(2) : ""))
+      if (typeof ev.live === "number" && ev.live >= 0) parts.push("live " + ev.live.toFixed(2))
+      if (ev.streak) parts.push("streak " + ev.streak)
+      if (ev.width && ev.minWidth) parts.push("w " + ev.width + "/" + ev.minWidth)
+      if (ev.edge) parts.push("edge cut")
+      if (ev.crowd) parts.push("2nd face")
+      if (ev.held) parts.push("cooldown")
+      testDetail = parts.join("  ·  ")
     } else if (ev.type === "result") {
       if (ev.result === "ok") {
         testState = "success"
@@ -513,7 +540,7 @@ Item {
               visible: !root.webcam
               width: parent.width
               title: "Improve noisy cameras"
-              detail: "For grainy IR cameras: steady the picture and add local contrast before matching"
+              detail: "Only for clipped/blown-out IR cameras; leave off on clean or grainy sensors (raises impostor similarity)"
               checked: root.status.irEnhance === true
               busy: actionProc.running
               interactive: root.status.installed === true && !actionProc.running
@@ -522,6 +549,139 @@ Item {
               fontFamily: root.fontFamily
               onToggled: root.run(["set", "ir_enhance", checked ? "off" : "on"],
                 "Improve noisy cameras " + (checked ? "off" : "on"))
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.space(6)
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "Password reminder"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: root.status.passwordEvery > 0
+                  ? (root.status.passwordDue === true
+                      ? "Due now — unlock once with your password to reset"
+                      : "Every " + root.status.passwordEvery + " days"
+                        + (typeof root.status.passwordDaysLeft === "number" ? " (" + root.status.passwordDaysLeft + "d remaining)" : ""))
+                  : "Off — never asks for your password on a schedule"
+                color: root.foreground
+                opacity: 0.55
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              ButtonGroup {
+                options: [
+                  { value: "0", label: "Off" },
+                  { value: "3", label: "3d" },
+                  { value: "7", label: "7d" },
+                  { value: "14", label: "14d" },
+                  { value: "30", label: "30d" }
+                ]
+                value: String(root.status.passwordEvery !== undefined ? root.status.passwordEvery : 7)
+                enabled: root.status.installed === true && !actionProc.running
+                opacity: enabled ? 1 : 0.55
+                focusable: false
+                foreground: root.foreground
+                background: root.background
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                onChanged: function(value) {
+                  if (value !== String(root.status.passwordEvery !== undefined ? root.status.passwordEvery : 7))
+                    root.run(["set", "password_every", value], value === "0" ? "Password reminder off" : "Password reminder every " + value + " days")
+                }
+              }
+            }
+
+            SettingRow {
+              visible: root.status.loginManager === "greetd" && (root.status.pinReady === true || root.status.greetdPin === true)
+              width: parent.width
+              title: "Login PIN fallback"
+              detail: root.status.pinReady === true
+                ? "Separate PAM-backed PIN (" + (root.status.greetdPinService || "omafaze-pin") + ") on greetd"
+                : "Configure /etc/pam.d/" + (root.status.greetdPinService || "omafaze-pin") + " to activate"
+              checked: root.status.greetdPin === true
+              busy: actionProc.running
+              interactive: root.status.installed === true && !actionProc.running
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onToggled: root.run(["set", "greetd_pin", checked ? "off" : "on"],
+                "Login PIN fallback " + (checked ? "off" : "on"))
+            }
+          }
+
+          PanelSeparator { foreground: root.foreground }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(12)
+
+            PanelSectionHeader {
+              width: parent.width
+              text: "CAMERA"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "Rotation"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "For a camera turned on its side, like on a vertical monitor. If 90° finds no face, try 270°"
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            ButtonGroup {
+              options: [
+                { value: "0", label: "0°" },
+                { value: "90", label: "90°" },
+                { value: "180", label: "180°" },
+                { value: "270", label: "270°" }
+              ]
+              value: String(root.status.rotate || 0)
+              enabled: root.status.installed === true && !actionProc.running
+              opacity: enabled ? 1 : 0.55
+              focusable: false
+              foreground: root.foreground
+              background: root.background
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onChanged: function(value) {
+                if (value !== String(root.status.rotate || 0))
+                  root.run(["set", "rotate", value], value === "0" ? "Camera upright" : "Camera turned " + value + "°")
+              }
             }
           }
 
@@ -646,7 +806,7 @@ Item {
               elide: Text.ElideLeft
               textFormat: Text.PlainText
               text: root.message || "Esc to close"
-              color: root.messageIsError ? root.errorColor : root.foreground
+              color: root.messageIsError ? root.statusError : root.foreground
               opacity: root.message ? 0.9 : 0.4
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -717,9 +877,22 @@ Item {
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             text: root.testText
-            color: root.foreground
+            color: root.testState === "success" ? root.statusAccent : (root.testState === "failure" ? root.statusError : root.foreground)
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
+          }
+
+          Text {
+            visible: root.testDetail !== ""
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.testDetail
+            color: root.foreground
+            opacity: 0.65
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
           }
 
           Row {

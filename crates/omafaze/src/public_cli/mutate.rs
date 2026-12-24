@@ -38,7 +38,31 @@ fn apply(command: &str, args: &[OsString]) -> Result<u8, String> {
             let key = args[1].to_string_lossy();
             let value = args[2].to_string_lossy();
             write_setting(&key, &value)?;
+            if matches!(key.as_ref(), "device" | "rgb_fallback") {
+                super::lifecycle::root::sync_camera_access()?;
+            }
             println!("{key}={value}");
+        }
+        "apply" => {
+            let expected_rev = args[1].to_string_lossy();
+            let mut pairs = Vec::with_capacity(args.len() - 2);
+            for raw in &args[2..] {
+                let s = raw.to_string_lossy();
+                let (k, v) = s
+                    .split_once('=')
+                    .ok_or_else(|| format!("expected key=value, got '{s}'"))?;
+                pairs.push((k.to_owned(), v.to_owned()));
+            }
+            apply_settings(&expected_rev, &pairs)?;
+            if pairs
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "device" | "rgb_fallback"))
+            {
+                super::lifecycle::root::sync_camera_access()?;
+            }
+            for (k, v) in pairs {
+                println!("{k}={v}");
+            }
         }
         "enable" | "disable" => toggle(command == "enable", &args[1..])?,
         "enroll" => {
@@ -147,6 +171,37 @@ fn write_setting(key: &str, value: &str) -> Result<(), String> {
     };
     write_atomic(path, &replace_key(&config, key, value))
         .map_err(|error| format!("cannot write {CONFIG}: {error}"))
+}
+
+/// Atomically apply multiple validated key=value settings if the current
+/// config file matches `expected_rev` (prevents lost concurrent edits).
+fn apply_settings(expected_rev: &str, pairs: &[(String, String)]) -> Result<(), String> {
+    use rustix::fs::{FlockOperation, flock};
+    let path = Path::new(CONFIG);
+    let parent = path.parent().ok_or("invalid config path")?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let lock = fs::File::open(parent).map_err(|e| format!("cannot lock {CONFIG}: {e}"))?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|e| format!("cannot lock {CONFIG}: {e}"))?;
+    let config = match fs::read_to_string(path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::read_to_string(prefix().join("share/omafaze/config"))
+                .map_err(|error| format!("cannot read default config: {error}"))?
+        }
+        Err(error) => return Err(format!("cannot read {CONFIG}: {error}")),
+    };
+    let current = super::config_revision(&config);
+    if current != expected_rev {
+        return Err(format!(
+            "config changed since it was read (expected {expected_rev}, found {current}); reload and retry"
+        ));
+    }
+    let mut updated = config;
+    for (k, v) in pairs {
+        updated = replace_key(&updated, k, v);
+    }
+    write_atomic(path, &updated).map_err(|error| format!("cannot write {CONFIG}: {error}"))
 }
 
 pub(super) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {

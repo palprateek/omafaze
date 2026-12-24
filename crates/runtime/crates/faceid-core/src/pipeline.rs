@@ -885,6 +885,13 @@ pub fn run<C: Channel>(ctx: &ScanContext<'_>, channel: &mut C) -> Result<Outcome
                 width: face.rect.w.round() as u32,
                 attention: diagnostic_attention.into(),
                 live: pad_value,
+                streak: streak as u8,
+                needed: required as u8,
+                min_width: cfg.min_face_width,
+                threshold: (base_threshold * 1000.0).round() as i32,
+                edge: false,
+                crowd: false,
+                held: false,
             }))?;
             if score >= base_threshold && !matches!(diagnostic_attention, "ok" | "off") {
                 saw_attention = true;

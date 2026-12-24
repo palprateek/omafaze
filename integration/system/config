@@ -40,7 +40,19 @@ head_turns=off
 threshold_rgb=0.60
 
 # IR camera: auto picks the greyscale camera named "IR".
+# Also supports camss, libcamera, libcamera:front|back|external|ir, or /dev/videoN.
 device=auto
+
+# Clockwise rotation in degrees (0, 90, 180 or 270) for sideways/upside-down cameras.
+rotate=0
+
+# Ask for your password once every N days so you don't forget it (0 disables, max 90).
+password_every=7
+
+# Optional, separate PAM-backed PIN fallback on Omarchy's greetd login screen.
+# Never reads lock-screen PIN files; configure /etc/pam.d/<service> first.
+greetd_pin=off
+greetd_pin_service=omafaze-pin
 
 # Grainy IR cameras whose frames clip the face to white can be steadied in
 # software (frame averaging + local contrast) before matching. Opt-in;

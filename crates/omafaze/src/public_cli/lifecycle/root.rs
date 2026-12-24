@@ -25,8 +25,12 @@ const VENDOR_POLKIT: &str = "/usr/lib/pam.d/polkit-1";
 const SYSUSERS: &str = "/usr/lib/sysusers.d/omafaze.conf";
 const TMPFILES: &str = "/usr/lib/tmpfiles.d/omafaze.conf";
 const GREETD_CONFIG: &str = "/etc/greetd/config.toml";
-const GREETD_DROP_IN: &str = "/etc/systemd/system/greetd.service.d/10-omafaze.conf";
+const GREETD_RUN_CONFIG: &str = "/run/omafaze/greetd.toml";
+const GREETD_DROP_IN: &str = "/etc/systemd/system/greetd.service.d/50-omafaze.conf";
+const GREETD_LEGACY_DROP_IN: &str = "/etc/systemd/system/greetd.service.d/10-omafaze.conf";
 const GREETD_STOCK_GREETER: &str = "/usr/share/omarchy/default/splash/greeter";
+const CAMERA_DROP_IN_DIR: &str = "/etc/systemd/system/omafaze-scan@.service.d";
+const CAMERA_DROP_IN: &str = "/etc/systemd/system/omafaze-scan@.service.d/50-camera.conf";
 const BEGIN: &str = "# BEGIN Omafaze v1\n";
 const END: &str = "# END Omafaze v1\n";
 const LOCK_MARK: &str = "# Managed by Omafaze v1\n";
@@ -442,15 +446,149 @@ fn greetd_config(change: GreetdChange) -> Result<(Option<Snapshot>, Snapshot), S
 }
 
 fn greetd_drop_in() -> Snapshot {
+    let bin = prefix().join("bin/omafaze");
     Snapshot::new(
         format!(
             "{DROP_IN_MARK} (omafaze disable login removes this)\n\
              [Service]\n\
-             ExecStartPre={} _greetd-prepare\n",
-            prefix().join("bin/omafaze").display()
+             ExecStartPre=-{} _greetd-prepare\n\
+             ExecStart=\n\
+             ExecStart=/bin/sh -c 'if [ -r {GREETD_RUN_CONFIG} ]; then exec /usr/bin/greetd --config {GREETD_RUN_CONFIG}; fi; exec /usr/bin/greetd'\n",
+            bin.display()
         ),
         0o644,
     )
+}
+
+/// Build `/run/omafaze/greetd.toml` from `/etc/greetd/config.toml` without
+/// mutating `/etc/greetd/config.toml` (matches PR #26). Wraps the greeter
+/// command with an inline fallback to Omarchy's stock greeter so even
+/// uninstalling while `greetd` is running stays safe.
+fn render_greetd_run_config(stock_toml: &str) -> Result<String, String> {
+    let ours = prefix()
+        .join("share/omafaze/greetd/greeter")
+        .to_string_lossy()
+        .into_owned();
+    let mut result = String::with_capacity(stock_toml.len() + 160);
+    let mut section = String::new();
+    let mut changed = false;
+    for line in stock_toml.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let trimmed = body.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.trim_matches(['[', ']']).trim().to_ascii_lowercase();
+        } else if section == "default_session"
+            && let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == "command"
+        {
+            let Some(start) = value.find('"') else {
+                return Err(format!("{GREETD_CONFIG} has an unquoted login command"));
+            };
+            let rest = &value[start + 1..];
+            let Some(end) = rest.find('"') else {
+                return Err(format!("{GREETD_CONFIG} has an unterminated login command"));
+            };
+            let command = &rest[..end];
+            let args = if let Some(a) = command.strip_prefix(GREETD_STOCK_GREETER) {
+                a.trim()
+            } else if let Some(a) = command.strip_prefix(&ours) {
+                a.trim()
+            } else {
+                return Err(format!(
+                    "{GREETD_CONFIG} does not run Omarchy's login screen; not wrapped"
+                ));
+            };
+            if !args
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.'))
+            {
+                return Err(format!("{GREETD_CONFIG} has unexpected greeter arguments"));
+            }
+            let indent = &body[..body.len() - body.trim_start().len()];
+            let tail = if args.is_empty() {
+                String::new()
+            } else {
+                format!(" {args}")
+            };
+            result.push_str(&format!(
+                "{indent}command = \"/bin/sh -c 'if [ -x {ours} ]; then exec {ours} \\\"$@\\\"; fi; exec {GREETD_STOCK_GREETER} \\\"$@\\\"' _{tail}\""
+            ));
+            if line.ends_with('\n') {
+                result.push('\n');
+            }
+            changed = true;
+            continue;
+        }
+        result.push_str(line);
+    }
+    if !changed {
+        return Err(format!("{GREETD_CONFIG} has no [default_session] command"));
+    }
+    Ok(result)
+}
+
+fn write_greetd_run_config() -> Result<(), String> {
+    let stock = require(Path::new(GREETD_CONFIG))?;
+    let clean = greetd_text(stock.text()?, GreetdChange::StockGreeter)?
+        .unwrap_or_else(|| stock.text().unwrap_or_default().to_owned());
+    let rendered = render_greetd_run_config(&clean)?;
+    safe_dir(Path::new("/run/omafaze"), 0o755)?;
+    persist(
+        Path::new(GREETD_RUN_CONFIG),
+        Some(&Snapshot::new(rendered, 0o644)),
+    )
+}
+
+/// Conditional systemd drop-in granting `omafaze-scan@.service` media devices
+/// only when the selected camera uses `libcamera` or a `qcom-camss` pipeline.
+/// The root broker (`omafaze@.service`) never receives camera/media access.
+pub(crate) fn camera_access_content(backend: &str) -> Option<&'static str> {
+    match backend {
+        "libcamera" => Some(
+            "# Written by Omafaze (camera-access): the camera is read through libcamera.\n\
+             [Service]\n\
+             DeviceAllow=char-media rw\n\
+             DeviceAllow=char-dma_heap rw\n\
+             DeviceAllow=/dev/udmabuf rw\n\
+             Environment=LIBCAMERA_LOG_LEVELS=*:ERROR\n",
+        ),
+        "media" => Some(
+            "# Written by Omafaze (camera-access): the IR camera sits behind a camera pipeline.\n\
+             [Service]\n\
+             DeviceAllow=char-media rw\n",
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn sync_camera_access() -> Result<(), String> {
+    let probe = Command::new(engine()).arg("probe").output().ok();
+    let line = probe
+        .as_ref()
+        .filter(|o| o.status.success())
+        .map(crate::public_cli::text)
+        .unwrap_or_default();
+    let backend = crate::public_cli::tsv(&line, 5);
+    let path = Path::new(CAMERA_DROP_IN);
+    let dir = Path::new(CAMERA_DROP_IN_DIR);
+    if let Some(content) = camera_access_content(backend) {
+        let want = Snapshot::new(content, 0o644);
+        if snapshot(path)?.as_ref() != Some(&want) {
+            safe_dir(dir, 0o755)?;
+            persist(path, Some(&want))?;
+            let _ = ctl(&["daemon-reload"]);
+        }
+    } else if path.is_file() {
+        persist(path, None)?;
+        let _ = fs::remove_dir(dir);
+        let _ = ctl(&["daemon-reload"]);
+    }
+    Ok(())
+}
+
+fn remove_camera_access() {
+    let _ = fs::remove_file(CAMERA_DROP_IN);
+    let _ = fs::remove_dir(CAMERA_DROP_IN_DIR);
 }
 
 fn greetd_drop_in_owned() -> Result<Option<Snapshot>, String> {
@@ -686,8 +824,16 @@ fn draft_setup(login: bool, webcam: bool) -> Result<(Transaction, String), Strin
         if greetd_in_use() {
             let (before, after) = draft(Lane::OmarchyLogin)?;
             tx.add(Lane::OmarchyLogin.file(), before, Some(after));
-            let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+            // Migrate off legacy `/etc/greetd/config.toml` rewrites cleanly:
+            // restore stock `/etc/greetd/config.toml` and use the drop-in +
+            // `/run/omafaze/greetd.toml` wrapper instead (PR #26 design).
+            let (before, after) = greetd_config(GreetdChange::StockGreeter)?;
             tx.add(GREETD_CONFIG, before, Some(after));
+            if let Some(old) = snapshot(Path::new(GREETD_LEGACY_DROP_IN))?
+                && old.bytes.starts_with(DROP_IN_MARK.as_bytes())
+            {
+                tx.add(GREETD_LEGACY_DROP_IN, Some(old), None);
+            }
             let before = greetd_drop_in_owned()?;
             tx.add(GREETD_DROP_IN, before, Some(greetd_drop_in()));
         } else {
@@ -820,7 +966,13 @@ pub(super) fn setup(login: bool, webcam: bool) -> Result<(), String> {
         {
             return Err("socket ownership or permissions do not match the package".into());
         }
-        tx.apply()
+        tx.apply()?;
+        sync_camera_access()?;
+        if login && greetd_in_use() {
+            let _ = write_greetd_run_config();
+            let _ = ctl(&["daemon-reload"]);
+        }
+        Ok(())
     })();
     result.map_err(|error| failure(error, &tx, before))?;
     println!("  system setup complete");
@@ -852,8 +1004,13 @@ pub(crate) fn set_greetd_login(enable: bool) -> Result<(), String> {
         }
         let (before, after) = draft(Lane::OmarchyLogin)?;
         tx.add(Lane::OmarchyLogin.file(), before, Some(after));
-        let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+        let (before, after) = greetd_config(GreetdChange::StockGreeter)?;
         tx.add(GREETD_CONFIG, before, Some(after));
+        if let Some(old) = snapshot(Path::new(GREETD_LEGACY_DROP_IN))?
+            && old.bytes.starts_with(DROP_IN_MARK.as_bytes())
+        {
+            tx.add(GREETD_LEGACY_DROP_IN, Some(old), None);
+        }
         let before = greetd_drop_in_owned()?;
         let after = greetd_drop_in();
         if before.as_ref() != Some(&after) {
@@ -862,6 +1019,10 @@ pub(crate) fn set_greetd_login(enable: bool) -> Result<(), String> {
             }
             tx.add(GREETD_DROP_IN, before, Some(after));
         }
+        tx.apply()?;
+        write_greetd_run_config()?;
+        let _ = ctl(&["daemon-reload"]);
+        return Ok(());
     } else {
         if let Some(before) = snapshot(Path::new(Lane::OmarchyLogin.file()))?
             && before.text()?.contains(BEGIN)
@@ -878,13 +1039,18 @@ pub(crate) fn set_greetd_login(enable: bool) -> Result<(), String> {
                 Some(before.with_text(restored)),
             );
         }
-        if let Some(before) = snapshot(Path::new(GREETD_DROP_IN))?
-            && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
-        {
-            tx.add(GREETD_DROP_IN, Some(before), None);
+        for path in [GREETD_DROP_IN, GREETD_LEGACY_DROP_IN] {
+            if let Some(before) = snapshot(Path::new(path))?
+                && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
+            {
+                tx.add(path, Some(before), None);
+            }
         }
+        let _ = fs::remove_file(GREETD_RUN_CONFIG);
     }
-    tx.apply()
+    tx.apply()?;
+    let _ = ctl(&["daemon-reload"]);
+    Ok(())
 }
 
 /// Runs as greetd's `ExecStartPre`: re-apply the login integration if an
@@ -905,8 +1071,13 @@ pub(super) fn greetd_prepare() -> Result<(), String> {
     let mut tx = Transaction::default();
     let (before, after) = draft(Lane::OmarchyLogin)?;
     tx.add(Lane::OmarchyLogin.file(), before, Some(after));
-    let (before, after) = greetd_config(GreetdChange::OurGreeter)?;
+    let (before, after) = greetd_config(GreetdChange::StockGreeter)?;
     tx.add(GREETD_CONFIG, before, Some(after));
+    if let Some(old) = snapshot(Path::new(GREETD_LEGACY_DROP_IN))?
+        && old.bytes.starts_with(DROP_IN_MARK.as_bytes())
+    {
+        tx.add(GREETD_LEGACY_DROP_IN, Some(old), None);
+    }
     let before = greetd_drop_in_owned()?;
     let after = greetd_drop_in();
     if before.as_ref() != Some(&after) {
@@ -915,7 +1086,8 @@ pub(super) fn greetd_prepare() -> Result<(), String> {
         }
         tx.add(GREETD_DROP_IN, before, Some(after));
     }
-    tx.apply()
+    tx.apply()?;
+    write_greetd_run_config()
 }
 
 pub(super) fn teardown(keep: bool) -> Result<(), String> {
@@ -970,11 +1142,15 @@ pub(super) fn teardown(keep: bool) -> Result<(), String> {
                 Some(before.with_text(restored)),
             );
         }
-        if let Some(before) = snapshot(Path::new(GREETD_DROP_IN))?
-            && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
-        {
-            tx.add(GREETD_DROP_IN, Some(before), None);
+        for path in [GREETD_DROP_IN, GREETD_LEGACY_DROP_IN] {
+            if let Some(before) = snapshot(Path::new(path))?
+                && before.bytes.starts_with(DROP_IN_MARK.as_bytes())
+            {
+                tx.add(path, Some(before), None);
+            }
         }
+        let _ = fs::remove_file(GREETD_RUN_CONFIG);
+        remove_camera_access();
         state.polkit_created = false;
     }
     if !keep && state.config_owned {
@@ -1095,6 +1271,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn greetd_run_config_wraps_without_modifying_stock_and_scopes_camera_dropin() {
+        let stock = "[terminal]\nvt = 1\n\n[default_session]\n\
+                     command = \"/usr/share/omarchy/default/splash/greeter prateek\"\n\
+                     user = \"greeter\"\n";
+        let wrapped = render_greetd_run_config(stock).unwrap();
+        assert!(wrapped.contains("exec /usr/share/omarchy/default/splash/greeter"));
+        assert!(wrapped.contains("prateek"));
+        assert!(camera_access_content("v4l2").is_none());
+        assert!(camera_access_content("media").unwrap().contains("char-media rw"));
+        assert!(camera_access_content("libcamera").unwrap().contains("char-dma_heap rw"));
     }
 
     #[test]

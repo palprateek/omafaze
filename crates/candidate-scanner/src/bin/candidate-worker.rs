@@ -38,14 +38,21 @@ impl Channel for BrokerPipe {
                 if let Some(d) = update.diagnostic {
                     write!(
                         out,
-                        "SCORE {:.3} width {:.0} attention {:?} live {:.2} gaze {:.0} {:.0} eyes {:.2}",
+                        "SCORE {:.3} width {:.0} attention {:?} live {:.2} gaze {:.0} {:.0} eyes {:.2} streak {}/{} min_width {:.0} threshold {:.2} edge {} crowd {} held {}",
                         d.score,
                         d.width,
                         d.attention,
                         d.live.unwrap_or(-1.0),
                         d.gaze[0],
                         d.gaze[1],
-                        d.eyes
+                        d.eyes,
+                        d.streak,
+                        d.needed,
+                        d.min_width,
+                        d.threshold,
+                        u8::from(d.edge),
+                        u8::from(d.crowd),
+                        u8::from(d.held),
                     )?;
                     if d.attention == Some(Verdict::GazeAway) {
                         write!(out, " gaze_axes")?;
@@ -137,6 +144,7 @@ fn run() -> Result<(), String> {
         Format::Y16 => "Y16",
         Format::Yuyv | Format::IrYuyv => "YUYV",
         Format::Nv12 => "NV12",
+        Format::Xr24 => "XR24",
         Format::Mjpeg => "MJPG",
     };
     {

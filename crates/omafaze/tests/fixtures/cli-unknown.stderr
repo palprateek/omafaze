@@ -12,7 +12,12 @@ Usage: omafaze <command>
   enable  <place...|all>     use Omafaze for: lock login sudo polkit
   disable <place...|all>     stop using Omafaze there (password only)
   set <key> <value>          attention on|off, confirm on|off, head_turns on|off, ir_enhance on|off, threshold, match_frames,
-                             timeout_{sudo,polkit,lock,login,choose}
+                             timeout_{sudo,polkit,lock,login,choose}, rotate 0|90|180|270,
+                             password_every <days> (0: never), emitter auto|on|off,
+                             greetd_pin on|off, greetd_pin_service <pam>,
+                             device auto|camss|libcamera[:front|back|external|ir]|/dev/videoN
+  apply <rev> <key=value...> atomically apply validated settings if config revision matches
+  pin-ready                  exit 0 when opt-in greetd PIN PAM backend is enabled and configured
   settings                   open the Omafaze settings window
   doctor                     check every part of the installation
   update [--check]           refresh the shell plugin and check for a newer release
