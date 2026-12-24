@@ -64,7 +64,15 @@ gpg --homedir "$gpg_dir" --verify \
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
-`DDB7 F5DF DB28 7370 0EF8  2E5B 7281 836A 74C6 477E` before installing.
+`A5A7 261D 7F6B 4019 391A  4C2C A4F9 904F E32B 8FDF` before installing.
+
+> [!NOTE]
+> **Key rotation (2026-12-24):** Releases starting with `v0.1.0-16` are signed with
+> `Omafaze Release Signing` (`A5A7 261D 7F6B 4019 391A  4C2C A4F9 904F E32B 8FDF`,
+> expires 2028-12-23). The previous key `omaFace Rust Release Signing`
+> (`DDB7 F5DF DB28 7370 0EF8  2E5B 7281 836A 74C6 477E`, used for `v0.1.0-10`–`v0.1.0-15`)
+> was retired and revoked because its passphrase became irrecoverable; its revoked public
+> key is published on `v0.1.0-16` as `RETIRED-KEY-DDB7F5DFDB2873700EF82E5B7281836A74C6477E.asc`.
 
 > [!NOTE]
 > **Switching from omaFace (original or legacy Rust)?** Before installing Omafaze, restore your stock PAM and shell configuration with the old CLI and remove the old conflicting package:
