@@ -1,7 +1,7 @@
 # Local-worktree build, entirely offline. Supply the paths documented in README.md.
 pkgname=omafaze
 pkgver=0.1.0
-pkgrel=16
+pkgrel=17
 pkgdesc='Native Rust face unlock for Omarchy, with password fallback'
 arch=('x86_64' 'aarch64')
 url='https://github.com/palprateek/omafaze'
@@ -16,6 +16,7 @@ optdepends=('greetd: login screen integration (Omarchy 4.6)'
             'tpm2-tss: TPM-backed gallery sealing'
             'linux-enable-ir-emitter: for hardware that requires a separate emitter setup')
 options=('!strip' '!debug')
+install=omafaze.install
 source=()
 
 build() {

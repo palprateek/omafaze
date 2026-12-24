@@ -79,6 +79,53 @@ fn main() {
     }
 }
 
+#[cfg(feature = "omafaze-compat")]
+pub(crate) fn write_line(out: &mut impl std::io::Write, line: impl std::fmt::Display) -> Result<()> {
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(feature = "omafaze-compat")]
+pub(crate) fn println_safe(line: impl std::fmt::Display) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_line(&mut out, line)
+}
+
+#[cfg(feature = "omafaze-compat")]
+#[cfg(test)]
+mod stdout_tests {
+    use std::io;
+
+    struct BrokenPipeWriter;
+    impl io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct OtherErrorWriter;
+    impl io::Write for OtherErrorWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_ignores_broken_pipe_only() {
+        assert!(super::write_line(&mut BrokenPipeWriter, "false").is_ok());
+        assert!(super::write_line(&mut OtherErrorWriter, "false").is_err());
+    }
+}
+
 #[cfg(not(feature = "candidate-scanner"))]
 pub(crate) struct PrintChannel;
 #[cfg(not(feature = "candidate-scanner"))]

@@ -26,10 +26,10 @@ both check their SHA-256 digests. Model binaries are stored outside Git.
 
 ```sh
 work=$(mktemp -d)
-cp packaging/PKGBUILD "$work/"
+cp packaging/PKGBUILD packaging/omafaze.install "$work/"
 BUILDDIR="$work/build" PKGDEST="$work" makepkg -D "$work" --nosign
 
-package="$work/omafaze-0.1.0-16-x86_64.pkg.tar.zst"
+package="$work/omafaze-0.1.0-17-x86_64.pkg.tar.zst"
 pacman -Qip "$package"
 check=$(mktemp -d)
 bsdtar -xf "$package" -C "$check" usr
@@ -65,7 +65,8 @@ recognition, password fallback, and rollback on the target host before
 relying on face authentication.
 
 For distribution, use `makepkg --sign` or
-`gpg --detach-sign "$package"` with the distributor's key. Publish the
+`gpg --detach-sign "$package"` (binary format, without `--armor`, so both
+`pacman -U` and `gpg --verify` accept it) with the distributor's key. Publish the
 archive, detached signature, and SHA-256 checksum together. The archive
 includes the model licenses and pinned Rust dependency notices under
 `/usr/share/licenses/omafaze/`. Refresh `THIRD-PARTY-RUST` when the

@@ -132,13 +132,13 @@ pub(crate) fn dispatch(args: &[String]) -> Option<Result<i32>> {
     let user = args.get(2).map(String::as_str);
     Some(match (command, user, args.len()) {
         ("enroll", Some(user), _) => crate::product_enroll::enroll(user, &args[3..]),
-        ("list", Some(user), 3) => read_metadata(user).map(|m| {
-            println!("{}", m["appearances"]);
-            0
+        ("list", Some(user), 3) => read_metadata(user).and_then(|m| {
+            crate::println_safe(&m["appearances"])?;
+            Ok(0)
         }),
-        ("locked-out", Some(user), 3) => read_metadata(user).map(|m| {
-            println!("{}", m["lockedOut"]);
-            0
+        ("locked-out", Some(user), 3) => read_metadata(user).and_then(|m| {
+            crate::println_safe(&m["lockedOut"])?;
+            Ok(0)
         }),
         ("rename" | "remove", Some(user), _) => edit(command, user, &args[3..]),
         ("enroll" | "list" | "locked-out" | "rename" | "remove", _, _) => {

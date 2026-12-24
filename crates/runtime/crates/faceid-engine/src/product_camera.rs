@@ -24,12 +24,9 @@ pub(crate) fn dispatch(args: &[String]) -> Option<Result<i32>> {
         "emitter" => emitter(),
         "check-camera" => check_camera(args.get(2).is_some_and(|arg| arg == "webcam")),
         "password-status" => password_status(args.get(2).map(String::as_str).unwrap_or("")),
-        "selftest" => selftest(&model_dir()).map(|()| ok()),
-        "check-models" => check_models(&model_dir()).map(|()| ok()),
-        "backend-id" => {
-            println!("omafaze-v1");
-            Ok(0)
-        }
+        "selftest" => selftest(&model_dir()).and_then(|()| ok()),
+        "check-models" => check_models(&model_dir()).and_then(|()| ok()),
+        "backend-id" => crate::println_safe("omafaze-v1").map(|()| 0),
         _ => return None,
     };
     Some(code)
@@ -40,20 +37,17 @@ fn password_status(user: &str) -> Result<i32> {
     let uid = policy::uid_of(user);
     let due = uid.is_some_and(|u| policy::password_due(u, cfg.password_every));
     let days_left = uid.and_then(|u| policy::password_days_left(u, cfg.password_every));
-    println!(
-        "{}",
-        serde_json::json!({
-            "every": cfg.password_every,
-            "due": due,
-            "daysLeft": days_left,
-        })
-    );
+    crate::println_safe(serde_json::json!({
+        "every": cfg.password_every,
+        "due": due,
+        "daysLeft": days_left,
+    }))?;
     Ok(0)
 }
 
-fn ok() -> i32 {
-    println!("ok");
-    0
+fn ok() -> Result<i32> {
+    crate::println_safe("ok")?;
+    Ok(0)
 }
 
 fn fourcc(code: [u8; 4]) -> String {
@@ -79,16 +73,16 @@ fn probe(webcam: bool) -> Result<i32> {
     cfg.rgb_fallback |= webcam;
     if cfg.device == "camss" {
         if let Some(cam) = camss::discover() {
-            println!(
+            crate::println_safe(format_args!(
                 "{}\t{}\t{}x{}\tGREY\tir\tmedia",
                 cam.video_path.display(),
                 cam.sensor_name,
                 cam.width,
                 cam.height
-            );
+            ))?;
             return Ok(0);
         }
-        println!("none");
+        crate::println_safe("none")?;
         return Ok(1);
     }
     if cfg.device.starts_with("libcamera") {
@@ -96,37 +90,37 @@ fn probe(webcam: bool) -> Result<i32> {
         if let Some(desc) = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback) {
             let kind = if desc.is_ir { "ir" } else { "webcam" };
             let fmt = if desc.is_ir { "GREY" } else { "XR24" };
-            println!(
+            crate::println_safe(format_args!(
                 "{}\t{}\t{}x{}\t{fmt}\t{kind}\tlibcamera",
                 desc.selector(),
                 desc.model,
                 desc.width,
                 desc.height
-            );
+            ))?;
             return Ok(0);
         }
-        println!("none");
+        crate::println_safe("none")?;
         return Ok(1);
     }
     let (_, v4l) = camera::product_cameras(&cfg, false);
     if let Some(camera) = v4l.as_ref().filter(|c| c.info.is_ir) {
-        println!("{}", probe_line(camera));
+        crate::println_safe(probe_line(camera))?;
         return Ok(0);
     }
     if cfg.device == "auto"
         && let Some(cam) = camss::discover()
     {
-        println!(
+        crate::println_safe(format_args!(
             "{}\t{}\t{}x{}\tGREY\tir\tmedia",
             cam.video_path.display(),
             cam.sensor_name,
             cam.width,
             cam.height
-        );
+        ))?;
         return Ok(0);
     }
     if let Some(camera) = v4l {
-        println!("{}", probe_line(&camera));
+        crate::println_safe(probe_line(&camera))?;
         return Ok(0);
     }
     if cfg.device == "auto" {
@@ -134,17 +128,17 @@ fn probe(webcam: bool) -> Result<i32> {
         if let Some(desc) = libcamera::select(&cams, &cfg.device, cfg.rgb_fallback) {
             let kind = if desc.is_ir { "ir" } else { "webcam" };
             let fmt = if desc.is_ir { "GREY" } else { "XR24" };
-            println!(
+            crate::println_safe(format_args!(
                 "{}\t{}\t{}x{}\t{fmt}\t{kind}\tlibcamera",
                 desc.selector(),
                 desc.model,
                 desc.width,
                 desc.height
-            );
+            ))?;
             return Ok(0);
         }
     }
-    println!("none");
+    crate::println_safe("none")?;
     Ok(1)
 }
 
