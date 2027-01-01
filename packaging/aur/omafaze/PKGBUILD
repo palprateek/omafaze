@@ -33,7 +33,7 @@ noextract=('face_detection_yunet_2023mar.onnx'
            'face_landmarker_Nx3x256x256.onnx'
            'iris_landmark.tflite'
            'mobileone_s0_gaze.onnx')
-sha256sums=('d37c91e6516f98952adae856632772dfe0bf137d983045cc092294c9d3247c95'
+sha256sums=('4de4b1fd14190d2c3447eec477ad0be19c515b4496bb7b4a2046a50b398dcc90'
             '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4'
             '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79'
             'b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907'
