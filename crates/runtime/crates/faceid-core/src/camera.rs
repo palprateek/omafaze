@@ -287,6 +287,7 @@ pub struct ProductNode {
     pub path: PathBuf,
     pub card: String,
     pub formats: Vec<[u8; 4]>,
+    pub packed_yuyv: bool,
 }
 
 impl ProductNode {
@@ -297,14 +298,21 @@ impl ProductNode {
         let grey = self.formats.contains(b"GREY");
         let y16 = self.formats.contains(b"Y16 ");
         let yuyv = self.formats.contains(b"YUYV");
+        let mjpg = self.formats.contains(b"MJPG");
         let ir = grey || y16 || (yuyv && (stream_ir || product_ir));
         let format = if grey {
             PixelFormat::Grey8
         } else if y16 {
             PixelFormat::Grey16LE
-        } else if yuyv && (ir || allow_colour) {
+        } else if yuyv && ir {
+            if self.packed_yuyv && mjpg {
+                PixelFormat::Mjpeg
+            } else {
+                PixelFormat::Yuyv
+            }
+        } else if yuyv && allow_colour {
             PixelFormat::Yuyv
-        } else if allow_colour && self.formats.contains(b"MJPG") {
+        } else if allow_colour && mjpg {
             PixelFormat::Mjpeg
         } else if allow_colour && self.formats.contains(b"NV12") {
             PixelFormat::Nv12
@@ -320,6 +328,53 @@ impl ProductNode {
     pub fn is_ir_candidate(&self) -> bool {
         self.format(false).is_some()
     }
+}
+
+/// Some IR cameras (e.g. Chicony 04f2:b615 on ThinkPad X1 Carbon 6th) label
+/// packed 10-bit greyscale as YUYV: 640x480 at 1.25 bytes/pixel is advertised
+/// as 400x480 YUYV, giving a squashed noisy image. The giveaway is an MJPG
+/// discrete mode with the same height and 8/5 the width and no exact size match.
+fn yuyv_is_packed_sizes(
+    yuyv_sizes: &[v4l::framesize::FrameSizeEnum],
+    mjpg_sizes: &[v4l::framesize::FrameSizeEnum],
+) -> bool {
+    use v4l::framesize::FrameSizeEnum::Discrete;
+    if yuyv_sizes.is_empty() || mjpg_sizes.is_empty() {
+        return false;
+    }
+    let (w, h) = product_size(yuyv_sizes);
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let mut packed = false;
+    for entry in mjpg_sizes {
+        let Discrete(d) = entry else {
+            return false;
+        };
+        if d.width == w && d.height == h {
+            return false;
+        }
+        if d.height == h && u64::from(d.width) * 5 == u64::from(w) * 8 {
+            packed = true;
+        }
+    }
+    packed
+}
+
+fn yuyv_is_packed(device: &Device) -> bool {
+    let yuyv_sizes: Vec<_> = device
+        .enum_framesizes(FourCC::new(b"YUYV"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.size)
+        .collect();
+    let mjpg_sizes: Vec<_> = device
+        .enum_framesizes(FourCC::new(b"MJPG"))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.size)
+        .collect();
+    yuyv_is_packed_sizes(&yuyv_sizes, &mjpg_sizes)
 }
 
 fn product_ir_word(name: &str) -> bool {
@@ -341,8 +396,17 @@ pub struct ProductCamera {
 
 impl ProductCamera {
     pub fn scan_compatible(&self, cfg: &Config) -> bool {
-        self.info.is_ir == self.info.preferred.is_ir_native()
-            && (self.info.is_ir || cfg.rgb_fallback)
+        if self.info.is_ir {
+            matches!(
+                self.info.preferred,
+                PixelFormat::Grey8
+                    | PixelFormat::Grey16LE
+                    | PixelFormat::Yuyv
+                    | PixelFormat::Mjpeg
+            )
+        } else {
+            !self.info.preferred.is_ir_native() && cfg.rgb_fallback
+        }
     }
 }
 
@@ -386,19 +450,29 @@ fn product_node(path: &Path) -> Option<ProductNode> {
         return None;
     }
     let card = caps.card.split(|&b| b == 0).next().unwrap_or_default();
+    let card_str = String::from_utf8_lossy(card).into_owned();
+    let formats: Vec<[u8; 4]> = device
+        .enum_formats()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|desc| desc.fourcc.repr)
+        .collect();
+    let (product, stream) = card_str.rsplit_once(':').unwrap_or(("", &card_str));
+    let packed_yuyv = !formats.contains(b"GREY")
+        && !formats.contains(b"Y16 ")
+        && formats.contains(b"YUYV")
+        && formats.contains(b"MJPG")
+        && (product_ir_word(stream) || product_ir_word(product))
+        && yuyv_is_packed(&device);
     Some(ProductNode {
         path: path.to_owned(),
-        card: String::from_utf8_lossy(card).into_owned(),
-        formats: device
-            .enum_formats()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|desc| desc.fourcc.repr)
-            .collect(),
+        card: card_str,
+        formats,
+        packed_yuyv,
     })
 }
 
-fn product_size(sizes: impl IntoIterator<Item = v4l::framesize::FrameSizeEnum>) -> (u32, u32) {
+fn product_size(sizes: &[v4l::framesize::FrameSizeEnum]) -> (u32, u32) {
     use v4l::framesize::FrameSizeEnum::{Discrete, Stepwise};
     let (mut size, mut best) = ((640, 480), u32::MAX);
     for entry in sizes {
@@ -514,10 +588,13 @@ pub fn product_cameras(cfg: &Config, list: bool) -> (Vec<ProductNode>, Option<Pr
     };
     let chosen = node.and_then(|node| {
         let (preferred, is_ir, _) = node.format(cfg.device != "auto" || cfg.rgb_fallback)?;
-        let sizes = Device::with_path(&node.path)
+        let sizes: Vec<_> = Device::with_path(&node.path)
             .ok()
             .and_then(|device| device.enum_framesizes(preferred.into()).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.size)
+            .collect();
         Some(ProductCamera {
             info: CameraInfo {
                 path: node.path.clone(),
@@ -527,7 +604,7 @@ pub fn product_cameras(cfg: &Config, list: bool) -> (Vec<ProductNode>, Option<Pr
                 formats: node.formats.iter().map(PixelFormat::from_fourcc).collect(),
                 preferred,
             },
-            size: product_size(sizes.into_iter().map(|entry| entry.size)),
+            size: product_size(&sizes),
             fourcc: FourCC::from(preferred).repr,
         })
     });
@@ -929,7 +1006,28 @@ mod tests {
             path: PathBuf::from(format!("/dev/video{i}")),
             card: card.to_owned(),
             formats: formats.to_vec(),
+            packed_yuyv: false,
         };
+        let mut chicony_ir = node(9, "Chicony: IR Camera", &[*b"YUYV", *b"MJPG"]);
+        chicony_ir.packed_yuyv = true;
+        assert_eq!(chicony_ir.format(false), Some((PixelFormat::Mjpeg, true, 2)));
+        assert_eq!(
+            node(10, "Chicony: IR Camera", &[*b"YUYV", *b"MJPG"]).format(false),
+            Some((PixelFormat::Yuyv, true, 2))
+        );
+        let chicony_cam = ProductCamera {
+            info: CameraInfo {
+                path: chicony_ir.path.clone(),
+                name: chicony_ir.card.clone(),
+                serial: String::new(),
+                is_ir: true,
+                formats: vec![PixelFormat::Yuyv, PixelFormat::Mjpeg],
+                preferred: PixelFormat::Mjpeg,
+            },
+            size: (640, 480),
+            fourcc: *b"MJPG",
+        };
+        assert!(chicony_cam.scan_compatible(&Config::default()));
         let nodes = [
             node(0, "Ordinary: RGB", &[*b"NV12"]),
             node(1, "Ordinary: Cirrus Webcam", &[*b"YUYV", *b"MJPG"]),
@@ -974,17 +1072,52 @@ mod tests {
                 path: self.path.clone(),
                 card: self.card.clone(),
                 formats: self.formats.clone(),
+                packed_yuyv: self.packed_yuyv,
             }
         }
+    }
+
+    #[test]
+    fn packed_yuyv_detection_matches_chicony_ten_bit_ir_geometry() {
+        use v4l::framesize::{Discrete, FrameSizeEnum, Stepwise};
+        let discrete = |width, height| FrameSizeEnum::Discrete(Discrete { width, height });
+        assert!(yuyv_is_packed_sizes(
+            &[discrete(400, 480)],
+            &[discrete(640, 480)]
+        ));
+        assert!(yuyv_is_packed_sizes(
+            &[discrete(400, 480)],
+            &[discrete(320, 240), discrete(640, 480)]
+        ));
+        assert!(!yuyv_is_packed_sizes(
+            &[discrete(640, 480)],
+            &[discrete(640, 480)]
+        ));
+        assert!(!yuyv_is_packed_sizes(
+            &[discrete(400, 480)],
+            &[discrete(400, 480), discrete(640, 480)]
+        ));
+        assert!(!yuyv_is_packed_sizes(&[], &[discrete(640, 480)]));
+        assert!(!yuyv_is_packed_sizes(
+            &[discrete(400, 480)],
+            &[FrameSizeEnum::Stepwise(Stepwise {
+                min_width: 640,
+                max_width: 640,
+                step_width: 1,
+                min_height: 480,
+                max_height: 480,
+                step_height: 1,
+            })]
+        ));
     }
 
     #[test]
     fn product_size_keeps_discrete_ties_and_prefers_clamped_stepwise() {
         use v4l::framesize::{Discrete, FrameSizeEnum, Stepwise};
         let discrete = |width, height| FrameSizeEnum::Discrete(Discrete { width, height });
-        assert_eq!(product_size([]), (640, 480));
+        assert_eq!(product_size(&[]), (640, 480));
         assert_eq!(
-            product_size([discrete(200, 100), discrete(600, 400), discrete(680, 500)]),
+            product_size(&[discrete(200, 100), discrete(600, 400), discrete(680, 500)]),
             (600, 400)
         );
         let stepwise = FrameSizeEnum::Stepwise(Stepwise {
@@ -995,7 +1128,7 @@ mod tests {
             max_height: 420,
             step_height: 160,
         });
-        assert_eq!(product_size([discrete(640, 480), stepwise]), (800, 420));
+        assert_eq!(product_size(&[discrete(640, 480), stepwise]), (800, 420));
     }
 
     #[test]

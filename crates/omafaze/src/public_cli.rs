@@ -64,6 +64,7 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         "settings" => settings(),
         "test" => scan::test(first == "--json"),
         "_greeter-sock" => greeter_ipc::run(),
+        "_pam-note-password" => scan::pam_note_password(),
         "choose" => match first.as_ref() {
             "face" => scan::send_choice(b"CHOOSE face\n"),
             "password" => scan::send_choice(b"CHOOSE password\n"),

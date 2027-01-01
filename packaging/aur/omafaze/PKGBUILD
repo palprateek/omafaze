@@ -2,7 +2,7 @@
 
 pkgname=omafaze
 pkgver=0.1.0
-pkgrel=18
+pkgrel=19
 pkgdesc='Native Rust face unlock for Omarchy, with password fallback'
 arch=('x86_64' 'aarch64')
 url='https://github.com/palprateek/omafaze'

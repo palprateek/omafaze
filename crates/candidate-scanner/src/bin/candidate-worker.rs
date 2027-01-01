@@ -145,7 +145,7 @@ fn run() -> Result<(), String> {
         Format::Yuyv | Format::IrYuyv => "YUYV",
         Format::Nv12 => "NV12",
         Format::Xr24 => "XR24",
-        Format::Mjpeg => "MJPG",
+        Format::Mjpeg | Format::IrMjpeg => "MJPG",
     };
     {
         let mut out = io::stdout().lock();

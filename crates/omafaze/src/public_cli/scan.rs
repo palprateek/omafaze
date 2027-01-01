@@ -293,6 +293,40 @@ fn parse_gate_tokens(parts: &[&str]) -> (Option<String>, Option<u32>, Option<f64
     (streak, min_width, threshold, edge, crowd, held)
 }
 
+fn pam_note_password_request(pam_type: Option<&str>, pam_user: Option<&str>) -> Option<String> {
+    if pam_type != Some("auth") {
+        return None;
+    }
+    let user = pam_user?;
+    let valid = !user.is_empty()
+        && user.len() <= 64
+        && user != "."
+        && user != ".."
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    valid.then(|| format!("NOTE_PASSWORD {user}\n"))
+}
+
+pub(super) fn pam_note_password() -> CliResult {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(false);
+    }
+    let pam_type = std::env::var("PAM_TYPE").ok();
+    let pam_user = std::env::var("PAM_USER").ok();
+    let Some(request) = pam_note_password_request(pam_type.as_deref(), pam_user.as_deref()) else {
+        return Ok(false);
+    };
+    let Ok(mut reader) = call(request.as_bytes(), Duration::from_secs(1)) else {
+        return Ok(false);
+    };
+    let mut line = Vec::new();
+    let Ok(complete) = next_line(&mut reader, &mut line) else {
+        return Ok(false);
+    };
+    Ok(complete && String::from_utf8_lossy(&line).trim() == "RESULT ok")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +341,19 @@ mod tests {
     fn rejects_oversize_lines() {
         let line = vec![b'x'; MAX_LINE as usize + 1];
         assert!(stream_test(&mut line.as_slice(), &mut Vec::new(), true).is_err());
+    }
+
+    #[test]
+    fn pam_note_password_validates_type_and_username() {
+        assert_eq!(
+            pam_note_password_request(Some("auth"), Some("alice")),
+            Some("NOTE_PASSWORD alice\n".into())
+        );
+        assert_eq!(pam_note_password_request(Some("setcred"), Some("alice")), None);
+        assert_eq!(pam_note_password_request(Some("account"), Some("alice")), None);
+        assert_eq!(pam_note_password_request(None, Some("alice")), None);
+        assert_eq!(pam_note_password_request(Some("auth"), Some("")), None);
+        assert_eq!(pam_note_password_request(Some("auth"), Some("..")), None);
+        assert_eq!(pam_note_password_request(Some("auth"), Some("a b")), None);
     }
 }

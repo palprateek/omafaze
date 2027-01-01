@@ -32,7 +32,16 @@ ShellRoot {
   property bool sessionOpen: false
   property bool autoTried: false
   property bool pinAvailable: false
+  property bool attemptedPassword: false
+  property string lastFaceMessage: ""
+  property string faceReadyReason: ""
+  property string faceUnavailableMessage: ""
+  property bool pendingStartOnReady: false
   property string message: ""
+
+  Component.onCompleted: {
+    if (user !== "") sendSock("READY " + user)
+  }
 
   readonly property Layouts layouts: Layouts {
     layout: Quickshell.env("OMARCHY_SPLASH_XKBLAYOUT") ?? ""
@@ -81,15 +90,48 @@ ShellRoot {
     if (greeterSock.running) greeterSock.write(cmd + "\n")
   }
 
+  function unavailableMessageFor(reason) {
+    switch (reason) {
+      case "password-due": return "Password reminder due — type your password"
+      case "locked-out": return "Too many attempts — use your password"
+      case "not-enrolled": return "No face enrolled yet — use your password"
+      default: return "Use your password"
+    }
+  }
+
   function handleSocketLine(line) {
     const t = String(line || "").trim()
-    if (t.startsWith("STATUS ")) {
+    if (t.startsWith("READY ")) {
+      const parts = t.slice(6).split(/\s+/)
+      if (parts[0] === "ok") {
+        faceReadyReason = "ok"
+        faceUnavailableMessage = ""
+        if (pendingStartOnReady) {
+          pendingStartOnReady = false
+          startFaceNow()
+        }
+      } else if (parts[0] === "no") {
+        faceReadyReason = "no"
+        faceUnavailableMessage = unavailableMessageFor(parts[1] || "")
+        pendingStartOnReady = false
+        if (phase === "password" && !sessionOpen) {
+          message = faceUnavailableMessage
+        }
+      } else {
+        faceReadyReason = ""
+        if (pendingStartOnReady) {
+          pendingStartOnReady = false
+          startFaceNow()
+        }
+      }
+    } else if (t.startsWith("STATUS ")) {
       const state = t.slice(7).split(/\s+/)[0]
       applyStatus(state)
     } else if (t.startsWith("RESULT ")) {
       const parts = t.slice(7).split(/\s+/)
       if (parts[0] === "unavailable" && parts[1] === "password-due") {
-        message = "Password reminder due — type your password"
+        lastFaceMessage = "Password reminder due — type your password"
+        message = lastFaceMessage
       } else {
         applyStatus(parts[0])
       }
@@ -106,14 +148,32 @@ ShellRoot {
       case "attention": message = "Open your eyes and look at the screen…"; break
       case "covered": message = "Uncover the camera…"; break
       case "ok": message = "Signed in"; break
-      case "fail": message = "Face not recognized — use your password"; break
-      case "timeout": message = "No face found — use your password"; break
-      case "locked-out": message = "Too many attempts — use your password"; break
-      case "no-template": message = "No face enrolled yet — use your password"; break
-      case "busy": message = "The camera is finishing another attempt…"; break
+      case "fail":
+        lastFaceMessage = "Face not recognized — use your password"
+        message = lastFaceMessage
+        break
+      case "timeout":
+        lastFaceMessage = "No face found — use your password"
+        message = lastFaceMessage
+        break
+      case "locked-out":
+        lastFaceMessage = "Too many attempts — use your password"
+        message = lastFaceMessage
+        break
+      case "no-template":
+        lastFaceMessage = "No face enrolled yet — use your password"
+        message = lastFaceMessage
+        break
+      case "busy":
+        lastFaceMessage = "The camera is finishing another attempt…"
+        message = lastFaceMessage
+        break
       case "unavailable":
       case "disabled":
-      case "error": message = "Use your password"; break
+      case "error":
+        lastFaceMessage = "Use your password"
+        message = lastFaceMessage
+        break
     }
   }
 
@@ -130,6 +190,8 @@ ShellRoot {
     fakeProgress.stop()
     progress = 0
     pending = ""
+    attemptedPassword = false
+    lastFaceMessage = ""
     responseReady = false
     sessionOpen = false
     phase = "password"
@@ -166,6 +228,11 @@ ShellRoot {
       cancelRestartTimer.restart()
       return
     }
+    if (root.faceReadyReason === "no") {
+      root.pendingStartOnReady = true
+      root.sendSock("READY " + root.user)
+      return
+    }
     startFaceNow()
   }
 
@@ -174,6 +241,8 @@ ShellRoot {
     password.clear()
     password.failed = false
     pending = ""
+    attemptedPassword = false
+    lastFaceMessage = ""
     responseReady = true
     sessionOpen = true
     phase = "scan"
@@ -190,6 +259,7 @@ ShellRoot {
       const typed = password.take()
       if (typed !== "") {
         sendSock("CANCEL")
+        attemptedPassword = true
         pending = typed
         responseReady = true
         phase = "progress"
@@ -201,6 +271,7 @@ ShellRoot {
       const pin = password.take()
       if (pin === "") return
       autoTried = true
+      attemptedPassword = true
       sessionOpen = true
       pending = pin
       responseReady = true
@@ -210,9 +281,27 @@ ShellRoot {
       Greetd.createSession(user)
       return
     }
+    if (phase === "password" && sessionOpen) {
+      const typed = password.take()
+      if (typed !== "") {
+        attemptedPassword = true
+        pending = typed
+        responseReady = true
+        phase = "progress"
+        message = "Signing in…"
+      }
+      return
+    }
     if (phase !== "password" || sessionOpen) return
     const typed = password.take()
+    if (typed === "" && faceReadyReason === "no") {
+      pendingStartOnReady = true
+      sendSock("READY " + user)
+      return
+    }
     autoTried = true
+    attemptedPassword = typed !== ""
+    lastFaceMessage = ""
     sessionOpen = true
     pending = typed
     responseReady = true
@@ -238,7 +327,12 @@ ShellRoot {
     running: root.phase === "password" && !root.sessionOpen && !root.autoTried
     onTriggered: {
       root.autoTried = true
-      if (root.password.text === "") root.startFaceNow()
+      if (root.password.text !== "") return
+      if (root.faceReadyReason === "no") {
+        root.message = root.faceUnavailableMessage
+        return
+      }
+      root.startFaceNow()
     }
   }
 
@@ -283,12 +377,19 @@ ShellRoot {
     function onAuthFailure(message) {
       root.autoTried = true
       if (root.responseReady && root.pending !== "") {
-        root.password.failed = true
+        root.password.failed = false
+        root.attemptedPassword = true
         root.sessionOpen = true
         root.phase = "progress"
         root.message = "Signing in…"
         fakeProgress.restart()
         Greetd.createSession(user)
+        return
+      }
+      if (!root.attemptedPassword) {
+        const hadScan = root.phase === "scan" || root.phase === "progress"
+        const fallback = root.lastFaceMessage !== "" ? root.lastFaceMessage : "Use your password"
+        root.reset(hadScan ? fallback : root.message)
         return
       }
       root.password.failed = true
@@ -322,7 +423,8 @@ ShellRoot {
     }
     if (!value || value.service !== "login") return
     if (value.state === "password") {
-      message = "Password reminder due — type your password"
+      lastFaceMessage = "Password reminder due — type your password"
+      message = lastFaceMessage
       return
     }
     applyStatus(value.state)

@@ -349,6 +349,9 @@ fn note_password(args: &[String]) -> Result<()> {
     let user = args
         .get(2)
         .ok_or_else(|| faceid_core::Error::Policy("note-password needs <user>".into()))?;
+    if let Some(uid) = faceid_core::policy::uid_of(user) {
+        faceid_core::policy::note_password(uid)?;
+    }
     faceid_core::policy::Lockout::clear_locked(user).map(|_| ())
 }
 

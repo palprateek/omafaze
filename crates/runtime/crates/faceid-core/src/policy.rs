@@ -408,6 +408,9 @@ pub fn password_reminder_path(uid: u32) -> PathBuf {
 pub fn note_password_at(dir: &Path, uid: u32, now_s: u64) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
+    // omafaze@.service runs with UMask=0077; keep the directory traversable so
+    // unprivileged status tools (`omafaze status`, Settings) can read the 0644 files.
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
     let path = dir.join(uid.to_string());
     let tmp = dir.join(format!("{uid}.tmp"));
     std::fs::write(&tmp, format!("{now_s}\n"))?;
@@ -430,10 +433,11 @@ pub fn password_due_at(dir: &Path, uid: u32, days: u32, now_s: u64) -> bool {
         return false;
     }
     let path = dir.join(uid.to_string());
-    let last = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let last = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw.trim().parse::<u64>().unwrap_or(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => return false,
+    };
     if last == 0 || last > now_s.saturating_add(86_400) {
         let _ = note_password_at(dir, uid, now_s);
         return false;
@@ -1122,6 +1126,30 @@ mod tests {
     fn enrollment_cancel_marker_is_per_user() {
         assert!(enroll_cancel_path(1000).ends_with("run/user/1000/faceid-enroll-cancel"));
         assert_ne!(enroll_cancel_path(1000), enroll_cancel_path(1001));
+    }
+
+    #[test]
+    fn password_dir_is_public_and_due_resets_only_on_note_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("faceid-pw-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("password");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate a 0700 directory created under UMask=0077 before this fix.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let t0 = 1_700_000_000u64;
+        assert!(!password_due_at(&dir, 1000, 7, t0));
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(dir.join("1000")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755, "dir mode was {dir_mode:o}");
+        assert_eq!(file_mode, 0o644, "file mode was {file_mode:o}");
+
+        let t_due = t0 + 7 * 86_400;
+        assert!(password_due_at(&dir, 1000, 7, t_due));
+        note_password_at(&dir, 1000, t_due).unwrap();
+        assert!(!password_due_at(&dir, 1000, 7, t_due));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "test-hooks")]

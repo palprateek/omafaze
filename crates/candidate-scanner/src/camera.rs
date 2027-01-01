@@ -248,6 +248,7 @@ fn decode_format(lane: Camera, fourcc: [u8; 4]) -> Option<Format> {
         (Camera::Ir, b"GREY") => Some(Format::Grey),
         (Camera::Ir, b"Y16 ") => Some(Format::Y16),
         (Camera::Ir, b"YUYV") => Some(Format::IrYuyv),
+        (Camera::Ir, b"MJPG") => Some(Format::IrMjpeg),
         (Camera::Rgb, b"YUYV") => Some(Format::Yuyv),
         (Camera::Rgb, b"NV12") => Some(Format::Nv12),
         (Camera::Rgb, b"XR24") => Some(Format::Xr24),
@@ -322,7 +323,10 @@ impl<S: Source> Frames<S> {
     pub fn new(source: S) -> Result<Self, Error> {
         let lane = source.lane();
         let format = source.format();
-        let ir = matches!(format, Format::Grey | Format::Y16 | Format::IrYuyv);
+        let ir = matches!(
+            format,
+            Format::Grey | Format::Y16 | Format::IrYuyv | Format::IrMjpeg
+        );
         if (lane == Camera::Ir) != ir || source.width() == 0 {
             return Err(Error::InvalidConfig);
         }
@@ -475,11 +479,41 @@ mod tests {
     #[test]
     fn format_mapping_requires_the_selected_lane() {
         assert_eq!(decode_format(Camera::Ir, *b"YUYV"), Some(Format::IrYuyv));
+        assert_eq!(decode_format(Camera::Ir, *b"MJPG"), Some(Format::IrMjpeg));
         assert_eq!(decode_format(Camera::Rgb, *b"YUYV"), Some(Format::Yuyv));
         assert_eq!(decode_format(Camera::Rgb, *b"XR24"), Some(Format::Xr24));
         assert_eq!(decode_format(Camera::Ir, *b"XR24"), None);
-        assert_eq!(decode_format(Camera::Ir, *b"MJPG"), None);
+        assert_eq!(decode_format(Camera::Ir, *b"NV12"), None);
         assert_eq!(decode_format(Camera::Rgb, *b"GREY"), None);
+    }
+
+    #[test]
+    fn frames_rejects_mjpeg_on_ir_and_accepts_ir_mjpeg() {
+        struct Dummy(Camera, Format);
+        impl Source for Dummy {
+            fn lane(&self) -> Camera {
+                self.0
+            }
+            fn format(&self) -> Format {
+                self.1
+            }
+            fn width(&self) -> usize {
+                640
+            }
+            fn next(&mut self, _: Duration) -> Result<Option<Packet>, Error> {
+                Ok(None)
+            }
+        }
+        assert!(matches!(
+            Frames::new(Dummy(Camera::Ir, Format::Mjpeg)),
+            Err(Error::InvalidConfig)
+        ));
+        assert!(Frames::new(Dummy(Camera::Ir, Format::IrMjpeg)).is_ok());
+        assert!(matches!(
+            Frames::new(Dummy(Camera::Rgb, Format::IrMjpeg)),
+            Err(Error::InvalidConfig)
+        ));
+        assert!(Frames::new(Dummy(Camera::Rgb, Format::Mjpeg)).is_ok());
     }
 
     #[test]

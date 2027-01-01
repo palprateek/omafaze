@@ -7,19 +7,59 @@
 //! - stdin `"FACE"` sends `FACE\n` to start scanning for the active PAM attempt.
 //! - stdin `"CANCEL"` sends `CANCEL\n` immediately so typing drops straight
 //!   into `pam_unix` without waiting for camera timeout.
+//! - stdin `"READY <user>"` queries `/run/omafaze.sock` (`READY <user>`) and
+//!   emits `READY ok` or `READY no <reason>`.
 //! - stdin `"QUIT"` shuts the listener down cleanly.
-//! - stdout emits `CONNECTED`, forwarded `STATUS`/`RESULT` lines, and `CLOSED`.
+//! - stdout emits `CONNECTED`, `READY ...`, forwarded `STATUS`/`RESULT` lines, and `CLOSED`.
 
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
 use rustix::net::sockopt::socket_peercred;
+
+const ENGINE_SOCKET: &str = "/run/omafaze.sock";
+
+fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user != "."
+        && user != ".."
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn query_ready_at(socket_path: &Path, user: &str) -> String {
+    if !valid_user(user) {
+        return "READY error".into();
+    }
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return "READY error".into();
+    };
+    let timeout = Some(Duration::from_millis(400));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if stream.write_all(format!("READY {user}\n").as_bytes()).is_err()
+        || stream.flush().is_err()
+    {
+        return "READY error".into();
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream).take(256);
+    if reader.read_line(&mut line).is_err() {
+        return "READY error".into();
+    }
+    match line.trim().strip_prefix("RESULT ") {
+        Some(rest) if !rest.is_empty() => format!("READY {rest}"),
+        _ => "READY error".into(),
+    }
+}
 
 fn socket_path() -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
@@ -74,6 +114,12 @@ pub(super) fn run() -> Result<bool, String> {
                         let _ = stream.flush();
                     }
                     active = None;
+                }
+                line if line.starts_with("READY ") => {
+                    let user = line[6..].trim();
+                    let reply = query_ready_at(Path::new(ENGINE_SOCKET), user);
+                    let _ = writeln!(stdout, "{reply}");
+                    let _ = stdout.flush();
                 }
                 "QUIT" => break,
                 _ => {}
@@ -131,4 +177,33 @@ pub(super) fn run() -> Result<bool, String> {
 
     let _ = fs::remove_file(&path);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_ready_forwards_reason_and_rejects_invalid_users() {
+        assert_eq!(query_ready_at(Path::new("/nonexistent"), "a b"), "READY error");
+        assert_eq!(query_ready_at(Path::new("/nonexistent"), ".."), "READY error");
+
+        let dir = std::env::temp_dir().join(format!("omafaze-greeter-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("omafaze.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(line, "READY alice\n");
+            stream.write_all(b"RESULT no password-due\n").unwrap();
+        });
+
+        assert_eq!(query_ready_at(&sock, "alice"), "READY no password-due");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

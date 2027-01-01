@@ -26,6 +26,7 @@ enum PublicRequest {
     Ready(String),
     Choose(Choice),
     Reset,
+    NotePassword(String),
 }
 
 fn request(line: &str) -> std::result::Result<PublicRequest, &'static str> {
@@ -33,6 +34,7 @@ fn request(line: &str) -> std::result::Result<PublicRequest, &'static str> {
         ["CHOOSE", "face"] => Ok(PublicRequest::Choose(Choice::Face)),
         ["CHOOSE", "password"] => Ok(PublicRequest::Choose(Choice::Password)),
         ["RESET"] => Ok(PublicRequest::Reset),
+        ["NOTE_PASSWORD", user] if valid_user(user) => Ok(PublicRequest::NotePassword((*user).into())),
         ["READY", user] if valid_user(user) => Ok(PublicRequest::Ready((*user).into())),
         ["META", user] if valid_user(user) => Ok(PublicRequest::Metadata((*user).into())),
         ["VERIFY", user, service] if valid_user(user) => match *service {
@@ -71,15 +73,20 @@ pub(super) fn serve() -> Result<i32> {
         Ok(PublicRequest::Ready(user)) => match verify_ready_peer(peer, &user) {
             Ok(uid) => {
                 let cfg = Config::load(config_path()).unwrap_or_default();
+                #[cfg(feature = "candidate-scanner")]
                 let has_face = crate::candidate_gallery::load(&cfg, &user)
                     .ok()
                     .flatten()
                     .is_some();
-                let ready = cfg.login
-                    && has_face
-                    && !policy::password_due(uid, cfg.password_every)
-                    && !Lockout::load(&user).paused(&cfg);
-                client.emit_line(if ready { "RESULT ok" } else { "RESULT no" })?;
+                #[cfg(not(feature = "candidate-scanner"))]
+                let has_face = false;
+                let line = ready_reply(
+                    &cfg,
+                    has_face,
+                    Lockout::load(&user).paused(&cfg),
+                    policy::password_due(uid, cfg.password_every),
+                );
+                client.emit_line(line)?;
                 return Ok(0);
             }
             Err(reason) => reason,
@@ -139,9 +146,43 @@ pub(super) fn serve() -> Result<i32> {
             },
             Err(reason) => reason,
         },
+        Ok(PublicRequest::NotePassword(user)) => match verify_peer(peer, &user, true) {
+            Ok(uid) => {
+                if let Err(error) = policy::note_password(uid) {
+                    eprintln!("omafaze-engine: note_password({uid}): {error}");
+                    "error write"
+                } else if Lockout::clear_locked(&user).is_err() {
+                    "error write"
+                } else {
+                    policy::audit(
+                        "note-password",
+                        &user,
+                        "password",
+                        "ok",
+                        started.elapsed().as_millis(),
+                    );
+                    "ok"
+                }
+            }
+            Err(reason) => reason,
+        },
     };
     client.emit_line(&format!("RESULT {reply}"))?;
     Ok(i32::from(!client.success))
+}
+
+fn ready_reply(cfg: &Config, has_face: bool, paused: bool, password_due: bool) -> &'static str {
+    if !cfg.login {
+        "RESULT no disabled"
+    } else if !has_face {
+        "RESULT no not-enrolled"
+    } else if paused {
+        "RESULT no locked-out"
+    } else if password_due {
+        "RESULT no password-due"
+    } else {
+        "RESULT ok"
+    }
 }
 
 fn privileged(service: &str) -> bool {
@@ -712,5 +753,43 @@ mod tests {
         assert_eq!(next["seq"], first["seq"]);
         assert_eq!(fs::metadata(status)?.permissions().mode() & 0o777, 0o644);
         Ok(())
+    }
+
+    #[test]
+    fn note_password_request_requires_valid_user_and_root_peer() {
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+        assert!(matches!(
+            request(&format!("NOTE_PASSWORD {user}")),
+            Ok(PublicRequest::NotePassword(_))
+        ));
+        assert!(request("NOTE_PASSWORD ../evil").is_err());
+        let uid = wire::uid_of(&user).unwrap();
+        assert_eq!(verify_peer(Some(0), &user, true), Ok(uid));
+        if uid != 0 {
+            assert_eq!(verify_peer(Some(uid), &user, true), Err("denied peer"));
+        }
+    }
+
+    #[test]
+    fn ready_reply_reports_exact_unready_reason() {
+        let enabled = Config {
+            login: true,
+            ..Config::default()
+        };
+        let disabled = Config {
+            login: false,
+            ..Config::default()
+        };
+        assert_eq!(ready_reply(&disabled, true, false, false), "RESULT no disabled");
+        assert_eq!(
+            ready_reply(&enabled, false, false, false),
+            "RESULT no not-enrolled"
+        );
+        assert_eq!(ready_reply(&enabled, true, true, false), "RESULT no locked-out");
+        assert_eq!(
+            ready_reply(&enabled, true, false, true),
+            "RESULT no password-due"
+        );
+        assert_eq!(ready_reply(&enabled, true, false, false), "RESULT ok");
     }
 }

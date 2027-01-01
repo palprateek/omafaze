@@ -206,7 +206,10 @@ fn run_scan(
         && policy::password_due(uid, cfg.password_every)
     {
         let verdict = Verdict::Unavailable("password-due".into());
-        let state = if service == "omafaze-lock" {
+        let state = if matches!(
+            service,
+            "omafaze-lock" | "omarchy-login" | "polkit-1" | "sudo" | "sddm"
+        ) {
             "password"
         } else {
             "idle"

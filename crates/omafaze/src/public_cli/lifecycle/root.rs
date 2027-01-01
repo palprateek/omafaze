@@ -33,6 +33,8 @@ const CAMERA_DROP_IN_DIR: &str = "/etc/systemd/system/omafaze-scan@.service.d";
 const CAMERA_DROP_IN: &str = "/etc/systemd/system/omafaze-scan@.service.d/50-camera.conf";
 const BEGIN: &str = "# BEGIN Omafaze v1\n";
 const END: &str = "# END Omafaze v1\n";
+const NOTE_BEGIN: &str = "# BEGIN Omafaze password-note v1\n";
+const NOTE_END: &str = "# END Omafaze password-note v1\n";
 const LOCK_MARK: &str = "# Managed by Omafaze v1\n";
 const THEME_MARK: &str =
     "# Omafaze login theme (omafaze disable login reverts to Omarchy's theme)\n";
@@ -298,6 +300,13 @@ fn rendered(name: &str) -> Result<String, String> {
         .replace("@PREFIX@", &prefix().to_string_lossy()))
 }
 
+fn password_note_fragment() -> String {
+    format!(
+        "auth       [success=ignore ignore=ignore default=ignore]  pam_exec.so quiet seteuid type=auth {}/bin/omafaze _pam-note-password\n",
+        prefix().to_string_lossy()
+    )
+}
+
 fn has_external_face(stack: &str) -> bool {
     stack.lines().any(|line| {
         line.split_ascii_whitespace()
@@ -306,22 +315,40 @@ fn has_external_face(stack: &str) -> bool {
     })
 }
 
+fn strip_managed_block(stack: &str, begin: &str, end: &str, fragment: &str) -> Result<String, String> {
+    let block = format!("{begin}{fragment}{end}");
+    let Some((head, tail)) = stack.split_once(&block) else {
+        return Err("managed PAM instructions changed; not overwritten".into());
+    };
+    if !head.is_empty() && !head.ends_with('\n') {
+        return Err("multiple or unmanaged Omafaze PAM instructions; not overwritten".into());
+    }
+    Ok(format!("{head}{tail}"))
+}
+
 fn strip(stack: &str, fragment: &str) -> Result<String, String> {
-    if !stack.contains(BEGIN.trim_end()) && !stack.contains(END.trim_end()) {
+    let has_face_mark = stack.contains(BEGIN.trim_end()) || stack.contains(END.trim_end());
+    let has_note_mark =
+        stack.contains(NOTE_BEGIN.trim_end()) || stack.contains(NOTE_END.trim_end());
+    if !has_face_mark && !has_note_mark {
         return if has_external_face(stack) {
             Err("existing Omafaze PAM instructions are unmanaged; remove them with the previous installation first".into())
         } else {
             Ok(stack.into())
         };
     }
-    let block = format!("{BEGIN}{fragment}{END}");
-    let Some((head, tail)) = stack.split_once(&block) else {
-        return Err("managed PAM instructions changed; not overwritten".into());
+    let mut restored = if has_face_mark {
+        strip_managed_block(stack, BEGIN, END, fragment)?
+    } else {
+        stack.to_string()
     };
-    let restored = format!("{head}{tail}");
-    if (!head.is_empty() && !head.ends_with('\n'))
-        || restored.contains(BEGIN.trim_end())
+    if restored.contains(NOTE_BEGIN.trim_end()) || restored.contains(NOTE_END.trim_end()) {
+        restored = strip_managed_block(&restored, NOTE_BEGIN, NOTE_END, &password_note_fragment())?;
+    }
+    if restored.contains(BEGIN.trim_end())
         || restored.contains(END.trim_end())
+        || restored.contains(NOTE_BEGIN.trim_end())
+        || restored.contains(NOTE_END.trim_end())
         || has_external_face(&restored)
     {
         return Err("multiple or unmanaged Omafaze PAM instructions; not overwritten".into());
@@ -342,10 +369,21 @@ fn populated(lane: Lane, text: &str, fragment: &str) -> Result<String, String> {
             lane.file()
         ));
     };
+    let anchor_end = match clean[anchor..].find('\n') {
+        Some(len) => anchor + len + 1,
+        None => clean.len(),
+    };
+    let note = password_note_fragment();
+    let sep = if clean[..anchor_end].ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     Ok(format!(
-        "{}{BEGIN}{fragment}{END}{}",
+        "{}{BEGIN}{fragment}{END}{}{sep}{NOTE_BEGIN}{note}{NOTE_END}{}",
         &clean[..anchor],
-        &clean[anchor..]
+        &clean[anchor..anchor_end],
+        &clean[anchor_end..]
     ))
 }
 
@@ -1211,6 +1249,10 @@ mod tests {
                      auth\tinclude\tsystem-auth   # password\r\n";
         let installed = populated(Lane::Sudo, stock, FRAGMENT).unwrap();
         assert!(installed.contains(&format!("{FRAGMENT}{END}auth\tinclude")));
+        assert!(installed.contains(&format!("{NOTE_BEGIN}{}", password_note_fragment())));
+        let legacy = format!("# comment\r\nauth sufficient pam_fprintd.so\r\n{BEGIN}{FRAGMENT}{END}auth\tinclude\tsystem-auth   # password\r\n");
+        assert_eq!(strip(&legacy, FRAGMENT).unwrap(), stock);
+        assert_eq!(populated(Lane::Sudo, &legacy, FRAGMENT).unwrap(), installed);
         assert_eq!(
             populated(Lane::Sudo, &installed, FRAGMENT).unwrap(),
             installed
@@ -1237,6 +1279,9 @@ mod tests {
                      account   include                     greetd\n";
         let installed = populated(Lane::OmarchyLogin, stock, FRAGMENT).unwrap();
         assert!(installed.contains(&format!("{BEGIN}{FRAGMENT}{END}auth      include")));
+        let note_idx = installed.find(NOTE_END).unwrap();
+        let guard_idx = installed.find("auth      [success=ignore").unwrap();
+        assert!(note_idx < guard_idx, "password-note must sit before keyring guard");
         assert_eq!(
             populated(Lane::OmarchyLogin, &installed, FRAGMENT).unwrap(),
             installed
