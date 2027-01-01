@@ -1,0 +1,11 @@
+[Unit]
+Description=Synchronize Omafaze shell plugin at graphical login
+After=graphical-session.target wayland-session-waitenv.service
+ConditionPathIsDirectory=%E/omarchy/plugins/io.github.palprateek.omafaze
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/bin/omafaze sync --auto --login
+
+[Install]
+WantedBy=graphical-session.target

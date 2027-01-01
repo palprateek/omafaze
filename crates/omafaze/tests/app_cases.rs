@@ -36,4 +36,24 @@ fn standalone_parses_the_original_direct_cases() {
         String::from_utf8_lossy(&bad_list.stderr),
         "omafaze: usage: omafaze list [--json]\n"
     );
+
+    let bad_sync = Command::new(env!("CARGO_BIN_EXE_omafaze"))
+        .args(["sync", "--bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_sync.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&bad_sync.stderr),
+        "omafaze: usage: omafaze sync [--auto [--login]]\n"
+    );
+
+    let bad_migrate = Command::new(env!("CARGO_BIN_EXE_omafaze"))
+        .args(["migrate-pam", "--bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_migrate.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&bad_migrate.stderr),
+        "omafaze: usage: omafaze migrate-pam [--dry-run]\n"
+    );
 }

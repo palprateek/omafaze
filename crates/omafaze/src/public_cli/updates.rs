@@ -2,8 +2,15 @@
 //! recovering a plugin never change PAM or the greeter's auth stack.
 
 mod diagnostics;
+mod sync_state;
 
 pub(super) use diagnostics::doctor;
+pub(in crate::public_cli) use sync_state::plugin_sync_status;
+use sync_state::{
+    GraphicalContext, SessionKind, ShellStatus, SyncMode, check_uid_graphical_alive_for_lock_recheck,
+    classify_session, cleanup_stale_staging, clear_deferred, collect_uid_signals, flock_bounded,
+    record_deferred, systemd_user_enable_best_effort,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -15,9 +22,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{CWD, FlockOperation, RenameFlags, flock, renameat_with};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde_json::Value;
 
+use super::lifecycle::pam::{PamEnv, inspect_pam};
 use super::{CONFIG, CliResult, captured, config_get, on, prefix, text};
 
 const PLUGIN_ID: &str = "io.github.palprateek.omafaze";
@@ -28,44 +36,129 @@ const RELEASES_URL: &str = "https://github.com/palprateek/omafaze/releases/lates
 const WAIT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-struct Layout {
+pub(in crate::public_cli) struct Layout {
     config_dir: PathBuf,
     installed: PathBuf,
     backups: PathBuf,
     source: PathBuf,
+    bar_source: PathBuf,
     upstream: PathBuf,
+    omafaze_prefix: PathBuf,
+    config_path: PathBuf,
+    pub(super) state_file: Option<PathBuf>,
 }
 
 impl Layout {
-    fn current() -> Result<Self, String> {
+    pub(in crate::public_cli) fn current() -> Result<Self, String> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .ok_or("cannot find the user’s home directory")?;
-        let config_dir = home.join(".config/omarchy");
+        let config_dir = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join("omarchy");
+        let pfx = prefix().to_path_buf();
         Ok(Self {
             installed: config_dir.join("plugins").join(PLUGIN_ID),
             config_dir,
             backups: home.join(".local/share/omarchy-plugin-backups"),
-            source: prefix().join("share/omafaze/plugin"),
+            source: pfx.join("share/omafaze/plugin"),
+            bar_source: pfx.join("share/omafaze/bar-widget"),
             upstream: env::var_os("OMAFAZE_UPSTREAM")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "/usr/share/omarchy/shell/plugins".into()),
+            omafaze_prefix: pfx,
+            config_path: PathBuf::from(CONFIG),
+            state_file: None,
         })
+    }
+}
+
+trait ShellOps {
+    fn plugin_list(&self) -> Option<String>;
+    fn validate(&self, candidate: &Path) -> bool;
+    fn rescan_plugins(&self);
+    fn omarchy(&self, args: &[&str], envs: &[(String, String)]) -> bool;
+    fn wait_live(&self, envs: &[(String, String)]) -> bool;
+    fn plugin_live(&self, envs: &[(String, String)]) -> bool;
+    fn fallback_notify(&self, confirmed_stock: bool);
+    fn is_locked_recheck(&self, ctx: &GraphicalContext) -> bool;
+}
+
+struct RealShellOps;
+
+impl ShellOps for RealShellOps {
+    fn plugin_list(&self) -> Option<String> {
+        captured(
+            Path::new("timeout"),
+            &["5", "omarchy", "plugin", "list", "--json"],
+        )
+    }
+
+    fn validate(&self, candidate: &Path) -> bool {
+        Command::new("timeout")
+            .args(["10", "omarchy", "plugin", "validate"])
+            .arg(candidate)
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn rescan_plugins(&self) {
+        quietly("timeout", &["5", "omarchy-shell", "shell", "rescanPlugins"]);
+    }
+
+    fn omarchy(&self, args: &[&str], envs: &[(String, String)]) -> bool {
+        omarchy_with_envs(args, envs)
+    }
+
+    fn wait_live(&self, envs: &[(String, String)]) -> bool {
+        wait_live_with_envs(envs)
+    }
+
+    fn plugin_live(&self, envs: &[(String, String)]) -> bool {
+        live_with_envs(Duration::from_secs(3), envs)
+    }
+
+    fn fallback_notify(&self, confirmed_stock: bool) {
+        quietly(
+            "notify-send",
+            &[
+                "-u",
+                "critical",
+                "Omafaze",
+                if confirmed_stock {
+                    "The Omafaze plugin failed to load, so Omarchy's own lock screen is back. Run: omafaze doctor"
+                } else {
+                    "Could not confirm recovery after an Omafaze failure. Check Omarchy's lock and polkit plugins."
+                },
+            ],
+        );
+    }
+
+    fn is_locked_recheck(&self, ctx: &GraphicalContext) -> bool {
+        check_uid_graphical_alive_for_lock_recheck(ctx)
     }
 }
 
 enum Registry {
     Explicit(BTreeMap<String, bool>),
-    Legacy(BTreeSet<String>),
+    Legacy {
+        disabled: BTreeSet<String>,
+        plugins: Option<BTreeSet<String>>,
+    },
 }
 
 impl Registry {
     fn read(layout: &Layout) -> Option<Self> {
-        if let Some(raw) = captured(
-            Path::new("timeout"),
-            &["5", "omarchy", "plugin", "list", "--json"],
-        ) && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw)
+        Self::read_with(layout, &RealShellOps)
+    }
+
+    fn read_with(layout: &Layout, ops: &dyn ShellOps) -> Option<Self> {
+        if let Some(raw) = ops.plugin_list()
+            && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw)
         {
             let states: BTreeMap<_, _> = items
                 .iter()
@@ -91,13 +184,31 @@ impl Registry {
                 .collect(),
             Some(_) => return None,
         };
-        Some(Self::Legacy(disabled))
+        let plugins = match config.get("plugins") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(list)) => Some(
+                list.iter()
+                    .filter_map(|item| item.get("id")?.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            Some(_) => return None,
+        };
+        Some(Self::Legacy { disabled, plugins })
     }
 
     fn enabled(&self, id: &str) -> Option<bool> {
         match self {
             Self::Explicit(states) => states.get(id).copied(),
-            Self::Legacy(disabled) => Some(!disabled.contains(id)),
+            Self::Legacy { disabled, plugins } => {
+                if disabled.contains(id) {
+                    return Some(false);
+                }
+                if id.starts_with("omarchy.") {
+                    Some(true)
+                } else {
+                    Some(plugins.as_ref().is_none_or(|p| p.contains(id)))
+                }
+            }
         }
     }
 
@@ -162,43 +273,42 @@ fn omarchy(args: &[&str]) -> bool {
     quietly("timeout", &bounded)
 }
 
-fn fallback_to_stock(layout: &Layout) {
+fn fallback_to_stock_with(layout: &Layout, ops: &dyn ShellOps) {
     eprintln!("omafaze: switching back to Omarchy's own lock screen and polkit dialog");
     // Run all recovery operations even if one fails. Do not discard the
     // previous tree here: only hand control back to the two stock plugins.
-    let disabled = omarchy(&["plugin", "disable", PLUGIN_ID]);
-    let lock = omarchy(&["plugin", "enable", STOCK_LOCK]);
-    let polkit = omarchy(&["plugin", "enable", STOCK_POLKIT]);
-    let restarted = omarchy(&["restart", "shell"]);
-    let verified = Registry::read(layout).is_some_and(|state| state.stock_enabled());
+    let disabled = ops.omarchy(&["plugin", "disable", PLUGIN_ID], &[]);
+    let lock = ops.omarchy(&["plugin", "enable", STOCK_LOCK], &[]);
+    let polkit = ops.omarchy(&["plugin", "enable", STOCK_POLKIT], &[]);
+    let restarted = ops.omarchy(&["restart", "shell"], &[]);
+    let verified = Registry::read_with(layout, ops).is_some_and(|state| state.stock_enabled());
     if !(disabled && lock && polkit && restarted && verified) {
         eprintln!(
             "omafaze: could not confirm stock lock and polkit recovery; check Omarchy's plugin state"
         );
     }
-    quietly(
-        "notify-send",
-        &[
-            "-u",
-            "critical",
-            "Omafaze",
-            if verified && restarted {
-                "The Omafaze plugin failed to load, so Omarchy's own lock screen is back. Run: omafaze doctor"
-            } else {
-                "Could not confirm recovery after an Omafaze failure. Check Omarchy's lock and polkit plugins."
-            },
-        ],
-    );
+    ops.fallback_notify(verified && restarted);
 }
 
-pub(super) fn sync() -> CliResult {
+fn fallback_to_stock(layout: &Layout) {
+    fallback_to_stock_with(layout, &RealShellOps);
+}
+
+pub(super) fn sync(args: &[OsString]) -> CliResult {
     if rustix::process::geteuid().is_root() {
         return Err("run sync as your user, not root".into());
     }
+    let mode = match args {
+        [] => SyncMode::Manual,
+        [a] if a == "--auto" => SyncMode::Auto { login: false },
+        [a, b] if a == "--auto" && b == "--login" => SyncMode::Auto { login: true },
+        _ => return Err("usage: omafaze sync [--auto [--login]]".into()),
+    };
     let layout = Layout::current()?;
-    let result = sync_at(&layout)?;
-    if result {
+    let result = publish_with(&layout, false, mode, collect_uid_signals)?;
+    if result && matches!(mode, SyncMode::Manual) {
         ensure_update_timer(false);
+        systemd_user_enable_best_effort();
     }
     Ok(result)
 }
@@ -222,6 +332,7 @@ pub(super) fn update(args: &[OsString]) -> CliResult {
             return Ok(false);
         }
         ensure_update_timer(false);
+        systemd_user_enable_best_effort();
     }
     if notify {
         // The timer runs unattended: stay quiet when the feature is off, when
@@ -238,7 +349,12 @@ pub(super) fn update(args: &[OsString]) -> CliResult {
     if status.available() {
         println!("{}", status.message());
         if check_only {
-            return Ok(false);
+            let sync = plugin_sync_status(&layout);
+            if let Some(reason) = sync.deferred_reason {
+                println!(
+                    "  Note: background sync was deferred ({reason}). Run `omafaze update` to apply."
+                );
+            }
         }
     } else if status.latest.is_none() {
         println!(
@@ -248,7 +364,21 @@ pub(super) fn update(args: &[OsString]) -> CliResult {
     } else {
         println!("Omafaze {} is up to date.", status.current);
     }
-    Ok(true)
+    let pam = inspect_pam(&PamEnv::live());
+    if pam.migration_required || pam.conflict {
+        println!(
+            "PAM schema requires attention (installed: {}, required: v{}):",
+            pam.effective_schema
+                .map(|v| format!("v{v}"))
+                .unwrap_or_else(|| "none".into()),
+            pam.required_schema
+        );
+        for item in pam.mismatch_descriptions() {
+            println!("  - {item}");
+        }
+        println!("  Run: omafaze migrate-pam");
+    }
+    Ok(!(check_only && (status.available() || pam.migration_required || pam.conflict)))
 }
 
 /// Keep the daily release check enabled for an installed plugin. Missing
@@ -505,7 +635,7 @@ pub(super) fn preview_install() -> CliResult {
         .tempdir()
         .map_err(|err| err.to_string())?;
     let candidate = stage.path().join("plugin");
-    if !build_candidate(&layout, &candidate)? {
+    if !build_candidate(&layout, &candidate, &RealShellOps)? {
         return Ok(false);
     }
     let registry = Registry::read(&layout).ok_or("cannot read Omarchy's plugin registry")?;
@@ -567,7 +697,7 @@ pub(super) fn archive() -> Result<(), String> {
     match fs::symlink_metadata(&layout.installed) {
         Ok(meta) if meta.is_dir() => {
             let lock = File::open(&layout.config_dir).map_err(|e| e.to_string())?;
-            flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|e| e.to_string())?;
+            flock_bounded(&lock).map_err(|e| e.to_string())?;
             let saved = backup(&layout).map_err(|e| e.to_string())?;
             fs::remove_dir_all(&layout.installed).map_err(|e| e.to_string())?;
             println!("Plugin moved to {}", saved.display());
@@ -580,7 +710,7 @@ pub(super) fn archive() -> Result<(), String> {
 }
 
 fn sync_at(layout: &Layout) -> CliResult {
-    publish(layout, false)
+    publish_with(layout, false, SyncMode::Manual, collect_uid_signals)
 }
 
 fn installed_tree(layout: &Layout, setup: bool) -> Result<bool, String> {
@@ -594,35 +724,29 @@ fn installed_tree(layout: &Layout, setup: bool) -> Result<bool, String> {
     }
 }
 
-fn build_candidate(layout: &Layout, candidate: &Path) -> CliResult {
+fn build_candidate(layout: &Layout, candidate: &Path, ops: &dyn ShellOps) -> CliResult {
     if let Err(error) = omafaze::plugin_port::build_plugin(
         &layout.upstream,
-        &prefix().to_string_lossy(),
+        &layout.omafaze_prefix.to_string_lossy(),
         &layout.source,
         candidate,
     ) {
         eprintln!("{error}");
         return Ok(false);
     }
-    if !Command::new("timeout")
-        .args(["10", "omarchy", "plugin", "validate"])
-        .arg(candidate)
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
+    if !ops.validate(candidate) {
         return Err("the built plugin failed Omarchy's manifest validation".into());
     }
     Ok(true)
 }
 
-fn sync_bar_widget(layout: &Layout) {
-    let src = prefix().join("share/omafaze/bar-widget");
+fn sync_bar_widget(layout: &Layout, rescan_shell: bool, ops: &dyn ShellOps) {
+    let src = &layout.bar_source;
     if !src.is_dir() {
         return;
     }
     let dst = layout.config_dir.join("plugins").join(BAR_PLUGIN_ID);
-    let prefix_str = prefix().to_string_lossy();
+    let prefix_str = layout.omafaze_prefix.to_string_lossy();
     let files = ["manifest.json", "BarWidget.qml", "FaceGlyph.qml"];
     let stage = match tempfile::Builder::new()
         .prefix(".omafaze-bar.")
@@ -647,13 +771,7 @@ fn sync_bar_widget(layout: &Layout) {
             return;
         }
     }
-    if !Command::new("timeout")
-        .args(["10", "omarchy", "plugin", "validate"])
-        .arg(&candidate)
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
+    if !ops.validate(&candidate) {
         eprintln!("omafaze: optional bar widget failed validation; skipping");
         return;
     }
@@ -669,28 +787,163 @@ fn sync_bar_widget(layout: &Layout) {
     };
     if let Err(err) = result {
         eprintln!("omafaze: could not install optional bar widget: {err}");
-    } else {
-        quietly("timeout", &["5", "omarchy-shell", "shell", "rescanPlugins"]);
+    } else if rescan_shell {
+        ops.rescan_plugins();
     }
 }
 
+fn omarchy_with_envs(args: &[&str], envs: &[(String, String)]) -> bool {
+    let mut cmd = Command::new("timeout");
+    cmd.arg("10").arg("omarchy").args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn live_with_envs(max: Duration, envs: &[(String, String)]) -> bool {
+    let max = format!("{:.3}", max.as_secs_f64().max(0.001));
+    let mut cmd = Command::new("timeout");
+    cmd.args([&max, "omarchy-shell", "omafaze", "status"]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| status_is_live(&text(&o)))
+}
+
+fn wait_live_with_envs(envs: &[(String, String)]) -> bool {
+    let end = Instant::now() + WAIT;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if live_with_envs(left.min(Duration::from_secs(3)), envs) {
+            return true;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        thread::sleep(POLL_INTERVAL.min(left));
+    }
+    false
+}
+
 fn publish(layout: &Layout, setup: bool) -> CliResult {
+    publish_with(layout, setup, SyncMode::Manual, collect_uid_signals)
+}
+
+fn publish_with<F>(
+    layout: &Layout,
+    setup: bool,
+    mode: SyncMode,
+    probe: F,
+) -> CliResult
+where
+    F: Fn() -> sync_state::UidRuntimeSignals,
+{
+    publish_with_ops(layout, setup, mode, probe, &RealShellOps)
+}
+
+fn publish_with_ops<F>(
+    layout: &Layout,
+    setup: bool,
+    mode: SyncMode,
+    probe: F,
+    ops: &dyn ShellOps,
+) -> CliResult
+where
+    F: Fn() -> sync_state::UidRuntimeSignals,
+{
+    if matches!(mode, SyncMode::Auto { .. })
+        && matches!(fs::symlink_metadata(&layout.installed), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(true);
+    }
+
     let existing = installed_tree(layout, setup)?;
-    // A lock on the config directory keeps concurrent hooks from publishing
-    // or rolling back each other's candidate. No persistent lockfile.
+    fs::create_dir_all(&layout.config_dir).map_err(|err| err.to_string())?;
+    // A bounded blocking lock on config_dir serializes concurrent hooks or
+    // triggers without spurious lock-contention failures.
     let lock = File::open(&layout.config_dir).map_err(|err| err.to_string())?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|err| format!("cannot lock shell plugin updates: {err}"))?;
+    flock_bounded(&lock).map_err(|err| format!("cannot lock shell plugin updates: {err}"))?;
+    cleanup_stale_staging(&layout.config_dir);
+
+    let before = Registry::read_with(layout, ops).ok_or("cannot read Omarchy's plugin registry")?;
+    let was_enabled = before.enabled(PLUGIN_ID) == Some(true);
+    let already_handed_over = before.handed_over();
+    let sync_status = plugin_sync_status(layout);
+
+    if !setup && existing && !sync_status.pending && was_enabled && already_handed_over {
+        clear_deferred(layout);
+        if matches!(mode, SyncMode::Auto { .. }) {
+            return Ok(true);
+        }
+        let sigs = probe();
+        match classify_session(&sigs) {
+            SessionKind::GraphicalUnlocked(ctx) if ctx.shell == ShellStatus::Ready => {
+                let envs = ctx.cmd_envs();
+                if ops.plugin_live(&envs) {
+                    sync_bar_widget(layout, true, ops);
+                    println!("Plugin already up to date.");
+                    println!("Omafaze plugin is live.");
+                    return Ok(true);
+                }
+            }
+            SessionKind::GraphicalLocked(_) => {
+                println!("Plugin already up to date (session is locked; skipped shell check).");
+                return Ok(true);
+            }
+            SessionKind::GraphicalLockUnknown(_) => {
+                println!("Plugin already up to date (lock state undetermined; skipped shell check).");
+                return Ok(true);
+            }
+            SessionKind::Headless | SessionKind::GraphicalUnlocked(_) => {
+                println!("Plugin already up to date.");
+                return Ok(true);
+            }
+        }
+    }
+
+    let session = if setup {
+        SessionKind::GraphicalUnlocked(GraphicalContext {
+            runtime_dir: sync_state::resolve_runtime_dir(),
+            wayland_display: env::var("WAYLAND_DISPLAY").ok(),
+            hypr_sig: env::var("HYPRLAND_INSTANCE_SIGNATURE").ok(),
+            omarchy_path: env::var_os("OMARCHY_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "/usr/share/omarchy".into()),
+            shell: ShellStatus::Ready,
+        })
+    } else {
+        classify_session(&probe())
+    };
+
+    if matches!(mode, SyncMode::Auto { .. }) {
+        match &session {
+            SessionKind::GraphicalLocked(_) => {
+                record_deferred(layout, "locked", &sync_status);
+                return Ok(true);
+            }
+            SessionKind::GraphicalLockUnknown(_) => {
+                record_deferred(layout, "lock-status-unknown", &sync_status);
+                return Ok(true);
+            }
+            SessionKind::Headless | SessionKind::GraphicalUnlocked(_) => {}
+        }
+    }
+
     let stage = tempfile::Builder::new()
         .prefix(".omafaze-candidate.")
         .tempdir_in(&layout.config_dir)
         .map_err(|err| err.to_string())?;
     let candidate = stage.path().join("plugin");
-    if !build_candidate(layout, &candidate)? {
+    if !build_candidate(layout, &candidate, ops)? {
         return Ok(false);
     }
 
-    let before = Registry::read(layout).ok_or("cannot read Omarchy's plugin registry")?;
     let replaced =
         !existing || !same_tree(&candidate, &layout.installed).map_err(|err| err.to_string())?;
     if !existing {
@@ -715,18 +968,51 @@ fn publish(layout: &Layout, setup: bool) -> CliResult {
     } else {
         println!("Plugin already up to date.");
     }
-    if setup && replaced {
-        quietly("timeout", &["5", "omarchy-shell", "shell", "rescanPlugins"]);
+
+    let config = fs::read_to_string(&layout.config_path).unwrap_or_default();
+    let handover = (!was_enabled || !already_handed_over)
+        && (setup || was_enabled || on(&config, "lock") || on(&config, "polkit"));
+    let envs: Vec<(String, String)> = match &session {
+        SessionKind::GraphicalUnlocked(ctx)
+        | SessionKind::GraphicalLocked(ctx)
+        | SessionKind::GraphicalLockUnknown(ctx) => ctx.cmd_envs(),
+        SessionKind::Headless => Vec::new(),
+    };
+
+    if matches!(session, SessionKind::Headless) {
+        sync_bar_widget(layout, false, ops);
+        clear_deferred(layout);
+        if !replaced && !handover {
+            println!("Plugin already up to date.");
+        } else {
+            println!("Synchronized plugin files on disk (no active graphical shell running).");
+        }
+        return Ok(true);
     }
 
-    let was_enabled = before.enabled(PLUGIN_ID) == Some(true);
-    let config = fs::read_to_string(CONFIG).unwrap_or_default();
-    let handover = (!was_enabled || !before.handed_over())
-        && (setup || was_enabled || on(&config, "lock") || on(&config, "polkit"));
+    if setup && replaced {
+        ops.rescan_plugins();
+    }
+
+    let shell_state = match &session {
+        SessionKind::GraphicalUnlocked(ctx) => ctx.shell,
+        _ => ShellStatus::NotRunning,
+    };
+
+    // During early login, omarchy-shell may not be ready yet: do not misclassify
+    // an unready shell as broken plugin files and fall back to stock.
+    if matches!(mode, SyncMode::Auto { login: true })
+        && matches!(shell_state, ShellStatus::NotRunning)
+    {
+        sync_bar_widget(layout, false, ops);
+        clear_deferred(layout);
+        return Ok(true);
+    }
+
     if handover {
-        let polkit = omarchy(&["plugin", "disable", STOCK_POLKIT]);
-        let enabled = polkit && omarchy(&["plugin", "enable", PLUGIN_ID]);
-        let verified = Registry::read(layout)
+        let polkit = ops.omarchy(&["plugin", "disable", STOCK_POLKIT], &envs);
+        let enabled = polkit && ops.omarchy(&["plugin", "enable", PLUGIN_ID], &envs);
+        let verified = Registry::read_with(layout, ops)
             .is_some_and(|state| state.enabled(PLUGIN_ID) == Some(true) && state.handed_over());
         if !(enabled && verified) {
             eprintln!("omafaze: the plugin is not enabled; run: omafaze setup");
@@ -735,26 +1021,49 @@ fn publish(layout: &Layout, setup: bool) -> CliResult {
             {
                 eprintln!("omafaze: could not restore previous plugin files: {error}");
             }
-            fallback_to_stock(layout);
+            fallback_to_stock_with(layout, ops);
             return Ok(false);
         }
     } else if !was_enabled {
         return Err("the plugin is not enabled; run: omafaze setup".into());
     }
 
-    if !replaced && !handover && plugin_live() {
-        sync_bar_widget(layout);
+    if !replaced && !handover && ops.plugin_live(&envs) {
+        sync_bar_widget(layout, true, ops);
+        clear_deferred(layout);
         println!("Omafaze plugin is live.");
         return Ok(true);
     }
-    sync_bar_widget(layout);
+
+    sync_bar_widget(layout, shell_state == ShellStatus::Ready, ops);
+    clear_deferred(layout);
+
+    if !replaced && !handover && matches!(mode, SyncMode::Auto { .. }) {
+        return Ok(true);
+    }
+
     println!("Restarting the shell to load it…");
-    let restarted = omarchy(&["restart", "shell"]);
-    // A refused restart (for example, while the session is locked) may
-    // leave the old instance replying to IPC. That is not evidence that
-    // the newly published files loaded.
-    if (restarted && wait_live()) || (!restarted && !replaced && plugin_live()) {
+    let restarted = ops.omarchy(&["restart", "shell"], &envs);
+    if (restarted && ops.wait_live(&envs)) || (!restarted && !replaced && ops.plugin_live(&envs)) {
         println!("Omafaze plugin is live.");
+        return Ok(true);
+    }
+
+    if !restarted
+        && let SessionKind::GraphicalUnlocked(ctx) = &session
+        && ops.is_locked_recheck(ctx)
+    {
+        if replaced {
+            let _ = undo_publication(&candidate, &layout.installed, existing);
+        }
+        record_deferred(layout, "locked", &plugin_sync_status(layout));
+        return Ok(matches!(mode, SyncMode::Auto { .. }));
+    }
+
+    if !restarted
+        && matches!(mode, SyncMode::Auto { login: true })
+        && shell_state == ShellStatus::Starting
+    {
         return Ok(true);
     }
 
@@ -765,8 +1074,8 @@ fn publish(layout: &Layout, setup: bool) -> CliResult {
     if replaced {
         match undo_publication(&candidate, &layout.installed, existing) {
             Ok(()) if existing => {
-                omarchy(&["restart", "shell"]);
-                if wait_live() {
+                ops.omarchy(&["restart", "shell"], &envs);
+                if ops.wait_live(&envs) {
                     println!("Previous plugin restored.");
                     return Ok(false);
                 }
@@ -775,7 +1084,7 @@ fn publish(layout: &Layout, setup: bool) -> CliResult {
             Err(error) => eprintln!("omafaze: could not restore previous plugin files: {error}"),
         }
     }
-    fallback_to_stock(layout);
+    fallback_to_stock_with(layout, ops);
     Ok(false)
 }
 
@@ -996,5 +1305,537 @@ mod tests {
                 .exists()
         );
         Ok(())
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct MockOps {
+        valid: AtomicBool,
+        wait_live_ok: AtomicBool,
+        live_ok: AtomicBool,
+        restart_ok: AtomicBool,
+        locked_recheck: AtomicBool,
+        validate_calls: AtomicUsize,
+        restart_calls: AtomicUsize,
+        fallback_calls: AtomicUsize,
+        omarchy_calls: Mutex<Vec<Vec<String>>>,
+        validate_delay_ms: AtomicUsize,
+    }
+
+    impl MockOps {
+        fn healthy() -> Self {
+            Self {
+                valid: AtomicBool::new(true),
+                wait_live_ok: AtomicBool::new(true),
+                live_ok: AtomicBool::new(true),
+                restart_ok: AtomicBool::new(true),
+                locked_recheck: AtomicBool::new(false),
+                validate_calls: AtomicUsize::new(0),
+                restart_calls: AtomicUsize::new(0),
+                fallback_calls: AtomicUsize::new(0),
+                omarchy_calls: Mutex::new(Vec::new()),
+                validate_delay_ms: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ShellOps for MockOps {
+        fn plugin_list(&self) -> Option<String> {
+            None
+        }
+
+        fn validate(&self, _candidate: &Path) -> bool {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            let delay = self.validate_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay as u64));
+            }
+            self.valid.load(Ordering::SeqCst)
+        }
+
+        fn rescan_plugins(&self) {}
+
+        fn omarchy(&self, args: &[&str], _envs: &[(String, String)]) -> bool {
+            self.omarchy_calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            if args == ["restart", "shell"] {
+                self.restart_calls.fetch_add(1, Ordering::SeqCst);
+                return self.restart_ok.load(Ordering::SeqCst);
+            }
+            true
+        }
+
+        fn wait_live(&self, _envs: &[(String, String)]) -> bool {
+            self.wait_live_ok.load(Ordering::SeqCst)
+        }
+
+        fn plugin_live(&self, _envs: &[(String, String)]) -> bool {
+            self.live_ok.load(Ordering::SeqCst)
+        }
+
+        fn fallback_notify(&self, _confirmed_stock: bool) {
+            self.fallback_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn is_locked_recheck(&self, _ctx: &GraphicalContext) -> bool {
+            self.locked_recheck.load(Ordering::SeqCst)
+        }
+    }
+
+    fn build_synthetic_upstream(upstream: &Path) {
+        let profiles: Value =
+            serde_json::from_str(include_str!("../plugin_port/profiles.json")).unwrap();
+        let files = profiles[0][1].as_array().unwrap();
+        for spec in files {
+            let src_rel = spec[0].as_str().unwrap();
+            let patches = spec[2].as_array().unwrap();
+            let mut body = String::new();
+            let mut tail = String::new();
+            let mut inserted = Vec::<String>::new();
+            let mut saw_truncating_range = false;
+            for p in patches {
+                let arr = p.as_array().unwrap();
+                let (anchor, replacement, end_opt) = if let Some(s) = arr[0].as_str() {
+                    if arr.len() == 3 {
+                        (s.to_owned(), arr[2].as_str().unwrap().to_owned(), arr[1].as_str())
+                    } else {
+                        (s.to_owned(), arr[1].as_str().unwrap().to_owned(), None)
+                    }
+                } else {
+                    let alt = arr[0].as_array().unwrap();
+                    (
+                        alt[0].as_str().unwrap().to_owned(),
+                        alt[1].as_str().unwrap().to_owned(),
+                        None,
+                    )
+                };
+                if inserted.iter().any(|prev| prev.contains(&anchor)) {
+                    inserted.push(replacement);
+                    continue;
+                }
+                let mut chunk = anchor;
+                if let Some(end_s) = end_opt {
+                    chunk.push_str("\n  // middle placeholder\n");
+                    chunk.push_str(end_s);
+                }
+                chunk.push('\n');
+                if arr.len() == 3 && arr[1].is_null() {
+                    tail.push_str(&chunk);
+                    saw_truncating_range = true;
+                } else {
+                    let _ = saw_truncating_range;
+                    body.push_str(&chunk);
+                }
+                inserted.push(replacement);
+            }
+            body.push_str(&tail);
+            if src_rel.contains("Service.qml") && !body.starts_with("import") {
+                body = format!("// synthetic upstream header\n{body}");
+            }
+            let target = upstream.join(src_rel);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, body).unwrap();
+        }
+    }
+
+    fn setup_test_layout(version_pkg: &str, version_inst: &str) -> (tempfile::TempDir, Layout) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config_dir = root.join("config/omarchy");
+        let plugins = config_dir.join("plugins");
+        let installed = plugins.join(PLUGIN_ID);
+        let backups = root.join("backups");
+        let source = root.join("usr/share/omafaze/plugin");
+        let bar_source = root.join("usr/share/omafaze/bar-widget");
+        let upstream = root.join("usr/share/omarchy/shell/plugins");
+        let config_path = root.join("etc/omafaze/config");
+        let state_file = root.join("state/omafaze/plugin-sync-state.json");
+
+        fs::create_dir_all(&plugins).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&bar_source).unwrap();
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, "lock=on\npolkit=on\nlogin=on\nsudo=on\n").unwrap();
+        build_synthetic_upstream(&upstream);
+
+        let write_own = |dir_p: &Path, ver: &str| {
+            fs::write(
+                dir_p.join("manifest.json"),
+                format!(
+                    r#"{{"schemaVersion":1,"id":"{PLUGIN_ID}","name":"Omafaze","version":"{ver}","kinds":["service"],"entryPoints":{{"service":"Service.qml"}}}}"#
+                ),
+            )
+            .unwrap();
+            for name in [
+                "FaceGlyph.qml",
+                "Settings.qml",
+                "EnrollRing.qml",
+                "SettingRow.qml",
+                "AppearanceRow.qml",
+            ] {
+                fs::write(dir_p.join(name), format!("// {name} {ver}\n")).unwrap();
+            }
+        };
+        write_own(&source, version_pkg);
+
+        fs::write(
+            bar_source.join("manifest.json"),
+            format!(
+                r#"{{"schemaVersion":1,"id":"{BAR_PLUGIN_ID}","name":"Bar","version":"{ver}","kinds":["bar-widget"],"entryPoints":{{"barWidget":"BarWidget.qml"}}}}"#,
+                ver = version_pkg
+            ),
+        )
+        .unwrap();
+        fs::write(bar_source.join("BarWidget.qml"), "// @PREFIX@/bin/omafaze\n").unwrap();
+        fs::write(bar_source.join("FaceGlyph.qml"), "// glyph\n").unwrap();
+
+        fs::write(
+            config_dir.join("shell.json"),
+            format!(
+                r#"{{"disabledPlugins":["{STOCK_LOCK}","{STOCK_POLKIT}"],"plugins":[{{"id":"{PLUGIN_ID}"}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let prev_source = root.join("prev-source");
+        fs::create_dir_all(&prev_source).unwrap();
+        write_own(&prev_source, version_inst);
+        omafaze::plugin_port::build_plugin(
+            &upstream,
+            &root.join("usr").to_string_lossy(),
+            &prev_source,
+            &installed,
+        )
+        .unwrap();
+
+        let layout = Layout {
+            config_dir,
+            installed,
+            backups,
+            source,
+            bar_source,
+            upstream,
+            omafaze_prefix: root.join("usr"),
+            config_path,
+            state_file: Some(state_file),
+        };
+        (dir, layout)
+    }
+
+    fn sig_unlocked(shell_ready: bool) -> sync_state::UidRuntimeSignals {
+        sync_state::UidRuntimeSignals {
+            graphical_target_active: true,
+            wayland_sockets: vec!["wayland-1".into()],
+            quickshell_omarchy_running: true,
+            shell_ping_ok: Some(shell_ready),
+            lock_probe_exit: Some(1),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn auto_sync_unlocked_graphical_upgrades_and_restarts() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops = MockOps::healthy();
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: false },
+            || sig_unlocked(true),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(
+            manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-20")
+        );
+        assert_eq!(
+            manifest_version(
+                &layout
+                    .config_dir
+                    .join("plugins")
+                    .join(BAR_PLUGIN_ID)
+                    .join("manifest.json")
+            )
+            .as_deref(),
+            Some("0.1.0-20")
+        );
+        // 1 validation for main plugin + 1 validation for optional bar widget
+        assert_eq!(ops.validate_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(!plugin_sync_status(&layout).pending);
+    }
+
+    #[test]
+    fn auto_sync_fast_path_skips_rebuild_when_versions_and_hashes_match() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-20");
+        let ops = MockOps::healthy();
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: true },
+            || sig_unlocked(false),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(ops.validate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn auto_sync_early_login_shell_unavailable_never_falls_back_to_stock() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops = MockOps::healthy();
+        ops.restart_ok.store(false, Ordering::SeqCst);
+        ops.live_ok.store(false, Ordering::SeqCst);
+        ops.wait_live_ok.store(false, Ordering::SeqCst);
+
+        // Cold login before omarchy-shell is running -> swap files cleanly, do not restart/fallback
+        let sigs = sync_state::UidRuntimeSignals {
+            graphical_target_active: true,
+            quickshell_omarchy_running: false,
+            shell_ping_ok: Some(false),
+            lock_probe_exit: Some(1),
+            ..Default::default()
+        };
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: true },
+            || sigs.clone(),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(
+            manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-20")
+        );
+        assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
+
+        // Also when shell is starting (`quickshell` spawned, ping not ready yet)
+        let (_dir2, layout2) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops2 = MockOps::healthy();
+        ops2.restart_ok.store(false, Ordering::SeqCst);
+        ops2.live_ok.store(false, Ordering::SeqCst);
+        ops2.wait_live_ok.store(false, Ordering::SeqCst);
+        let starting = sync_state::UidRuntimeSignals {
+            graphical_target_active: true,
+            quickshell_omarchy_running: true,
+            shell_ping_ok: Some(false),
+            lock_probe_exit: Some(1),
+            ..Default::default()
+        };
+        let ok2 = publish_with_ops(
+            &layout2,
+            false,
+            SyncMode::Auto { login: true },
+            || starting.clone(),
+            &ops2,
+        )
+        .unwrap();
+        assert!(ok2);
+        assert_eq!(
+            manifest_version(&layout2.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-20")
+        );
+        assert_eq!(ops2.fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn auto_sync_headless_tty_or_ssh_syncs_disk_without_restart_or_fallback() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops = MockOps::healthy();
+        ops.restart_ok.store(false, Ordering::SeqCst);
+        ops.wait_live_ok.store(false, Ordering::SeqCst);
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: false },
+            sync_state::UidRuntimeSignals::default,
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(
+            manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-20")
+        );
+        assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn auto_sync_ssh_with_active_gui_defers_when_locked_or_unknown_and_exposes_pending() {
+        for (exit_code, expected_reason) in [(0, "locked"), (2, "lock-status-unknown")] {
+            let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+            let ops = MockOps::healthy();
+            // WAYLAND_DISPLAY absent in env, but Hyprland socket dir exists for UID
+            let sigs = sync_state::UidRuntimeSignals {
+                hypr_socket_dirs: vec!["hypr_1".into()],
+                lock_probe_exit: Some(exit_code),
+                ..Default::default()
+            };
+            let ok = publish_with_ops(
+                &layout,
+                false,
+                SyncMode::Auto { login: false },
+                || sigs.clone(),
+                &ops,
+            )
+            .unwrap();
+            assert!(ok);
+            // Live plugin preserved untouched at 0.1.0-19; 0 validates/restarts/fallbacks
+            assert_eq!(
+                manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+                Some("0.1.0-19")
+            );
+            assert_eq!(ops.validate_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
+            let status = plugin_sync_status(&layout);
+            assert!(status.pending);
+            assert_eq!(status.deferred_reason.as_deref(), Some(expected_reason));
+        }
+    }
+
+    #[test]
+    fn auto_sync_concurrent_triggers_serialize_cleanly() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops = MockOps::healthy();
+        ops.validate_delay_ms.store(80, Ordering::SeqCst);
+        let (r1, r2) = thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                publish_with_ops(
+                    &layout,
+                    false,
+                    SyncMode::Auto { login: false },
+                    || sig_unlocked(true),
+                    &ops,
+                )
+            });
+            thread::sleep(Duration::from_millis(15));
+            let h2 = s.spawn(|| {
+                publish_with_ops(
+                    &layout,
+                    false,
+                    SyncMode::Auto { login: false },
+                    || sig_unlocked(true),
+                    &ops,
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(r1.unwrap());
+        assert!(r2.unwrap());
+        // Thread 1 rebuilt main + bar widget (2 validates); thread 2 waited on
+        // bounded flock, hit fast path, and performed 0 extra validations.
+        assert_eq!(ops.validate_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ops.restart_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn auto_sync_recovers_stale_staging_and_damaged_plugin_and_rolls_back_bad_shell() {
+        // 1. Leftover staging dirs + damaged manifest.json -> recovers cleanly
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let stale_stage = layout.config_dir.join(".omafaze-candidate.interrupted");
+        fs::create_dir_all(&stale_stage).unwrap();
+        fs::write(stale_stage.join("partial"), b"half").unwrap();
+        fs::remove_file(layout.installed.join("manifest.json")).unwrap();
+        let ops = MockOps::healthy();
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: false },
+            || sig_unlocked(true),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert!(!stale_stage.exists());
+        assert_eq!(
+            manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-20")
+        );
+
+        // 2. Shell fails to become live after unlocked swap -> rollback restores 0.1.0-19
+        let (_dir2, layout2) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops2 = MockOps::healthy();
+        ops2.wait_live_ok.store(false, Ordering::SeqCst);
+        let ok2 = publish_with_ops(
+            &layout2,
+            false,
+            SyncMode::Auto { login: false },
+            || sig_unlocked(true),
+            &ops2,
+        )
+        .unwrap();
+        assert!(!ok2);
+        assert_eq!(
+            manifest_version(&layout2.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-19")
+        );
+        assert_eq!(ops2.fallback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn upstream_omarchy_drift_triggers_sync_even_when_version_matches() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-20");
+        assert!(!plugin_sync_status(&layout).pending);
+        // Simulate upstream Omarchy changing lock/Service.qml cleanly while anchors remain valid
+        let svc = layout.upstream.join("lock/Service.qml");
+        let updated = format!("// omarchy patch note\n{}", fs::read_to_string(&svc).unwrap());
+        fs::write(&svc, updated).unwrap();
+        let st = plugin_sync_status(&layout);
+        assert!(st.pending);
+        assert!(st.drifted_files.contains(&"lock/Service.qml".to_string()));
+        let ops = MockOps::healthy();
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: true },
+            || sig_unlocked(true),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert!(!plugin_sync_status(&layout).pending);
+    }
+
+    #[test]
+    fn auto_sync_locked_during_restart_restores_previous_plugin_and_defers() {
+        let (_dir, layout) = setup_test_layout("0.1.0-20", "0.1.0-19");
+        let ops = MockOps::healthy();
+        ops.restart_ok.store(false, Ordering::SeqCst);
+        ops.live_ok.store(false, Ordering::SeqCst);
+        ops.wait_live_ok.store(false, Ordering::SeqCst);
+        ops.locked_recheck.store(true, Ordering::SeqCst);
+
+        let ok = publish_with_ops(
+            &layout,
+            false,
+            SyncMode::Auto { login: false },
+            || sig_unlocked(true),
+            &ops,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(
+            manifest_version(&layout.installed.join("manifest.json")).as_deref(),
+            Some("0.1.0-19")
+        );
+        let status = plugin_sync_status(&layout);
+        assert!(status.pending);
+        assert_eq!(status.deferred_reason.as_deref(), Some("locked"));
+        assert_eq!(ops.fallback_calls.load(Ordering::SeqCst), 0);
     }
 }

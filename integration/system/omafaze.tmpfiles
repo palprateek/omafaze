@@ -4,3 +4,7 @@ f /run/omafaze/status 0644 root root - {"state":"idle"}
 d /var/lib/omafaze 0755 root root -
 d /var/lib/omafaze/password 0755 root root -
 d /var/lib/omafaze/rust 0700 root root -
+z /var/lib/omafaze/plugin-sync.stamp 0644 root root -
+z /var/lib/omafaze/rust-install 0755 root root -
+z /var/lib/omafaze/rust-install/state.json 0644 root root -
+z /var/lib/omafaze/rust-install/backups 0700 root root -

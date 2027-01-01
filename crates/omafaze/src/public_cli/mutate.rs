@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
@@ -179,7 +179,7 @@ fn apply_settings(expected_rev: &str, pairs: &[(String, String)]) -> Result<(), 
     use rustix::fs::{FlockOperation, flock};
     let path = Path::new(CONFIG);
     let parent = path.parent().ok_or("invalid config path")?;
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    ensure_config_parent(parent).map_err(|e| format!("cannot prepare {}: {e}", parent.display()))?;
     let lock = fs::File::open(parent).map_err(|e| format!("cannot lock {CONFIG}: {e}"))?;
     flock(&lock, FlockOperation::LockExclusive)
         .map_err(|e| format!("cannot lock {CONFIG}: {e}"))?;
@@ -204,11 +204,91 @@ fn apply_settings(expected_rev: &str, pairs: &[(String, String)]) -> Result<(), 
     write_atomic(path, &updated).map_err(|error| format!("cannot write {CONFIG}: {error}"))
 }
 
+fn is_managed_config_dir(dir: &Path) -> bool {
+    Path::new(CONFIG).parent() == Some(dir) || Path::new(LOGIN_DROP_IN).parent() == Some(dir)
+}
+
+fn ensure_config_parent(parent: &Path) -> io::Result<()> {
+    ensure_config_parent_checked(parent, is_managed_config_dir(parent))
+}
+
+fn validate_config_dir(dir: &Path, enforce_trust: bool, repair_mode: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a directory", dir.display()),
+        ));
+    }
+    let trusted_uid = if cfg!(test) {
+        rustix::process::geteuid().as_raw()
+    } else {
+        0
+    };
+    if enforce_trust {
+        if meta.uid() != trusted_uid || meta.mode() & 0o1022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: not a trusted directory", dir.display()),
+            ));
+        }
+        if repair_mode && meta.mode() & 0o777 != 0o755 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_config_parent_checked(parent: &Path, managed: bool) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                cur = match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => break,
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // Newly created ancestor/target segments must be 0755 regardless of umask,
+    // without modifying pre-existing caller directories such as `/tmp`.
+    for dir in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o755).create(&dir) {
+            Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                validate_config_dir(&dir, true, true)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    validate_config_dir(parent, managed, managed)
+}
+
 pub(super) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic_checked(
+        path,
+        text,
+        path.parent().is_some_and(is_managed_config_dir),
+    )
+}
+
+fn write_atomic_checked(path: &Path, text: &str, managed: bool) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(parent)?;
+    ensure_config_parent_checked(parent, managed)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(text.as_bytes())?;
+    if rustix::process::geteuid().is_root() {
+        rustix::fs::fchown(
+            file.as_file(),
+            Some(rustix::process::Uid::ROOT),
+            Some(rustix::process::Gid::ROOT),
+        )?;
+    }
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o644))?;
     file.as_file().sync_all()?;
@@ -321,5 +401,116 @@ mod tests {
             replace_key("lock=off", "login", "on"),
             "lock=off\nlogin=on\n"
         );
+    }
+
+    #[test]
+    fn write_atomic_creates_public_dirs_without_touching_tmp_and_enforces_managed_trust() {
+        let tmp = std::env::temp_dir();
+        let tmp_before = fs::symlink_metadata(&tmp).unwrap().mode() & 0o7777;
+        let root = tmp.join(format!("omafaze-mutate-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let nested = root.join("sub/config");
+        write_atomic(&nested, "lock=on\n").unwrap();
+        assert_eq!(fs::symlink_metadata(&tmp).unwrap().mode() & 0o7777, tmp_before);
+        assert_eq!(fs::metadata(root.join("sub")).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&nested).unwrap().mode() & 0o777, 0o644);
+
+        // Pre-existing managed config dir with restrictive 0700 is repaired cleanly.
+        let managed = root.join("etc-omafaze");
+        fs::create_dir_all(&managed).unwrap();
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o700)).unwrap();
+        write_atomic_checked(&managed.join("config"), "sudo=on\n", true).unwrap();
+        assert_eq!(fs::metadata(&managed).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(managed.join("config")).unwrap().mode() & 0o777, 0o644);
+
+        // Untrusted group-writable managed dir must fail closed without chmod.
+        let untrusted = root.join("untrusted-etc");
+        fs::create_dir_all(&untrusted).unwrap();
+        fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(write_atomic_checked(&untrusted.join("config"), "sudo=on\n", true).is_err());
+        assert_eq!(fs::metadata(&untrusted).unwrap().mode() & 0o777, 0o775);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_config_dir_rejects_symlinks_and_repairs_restrictive_mode() {
+        let root = std::env::temp_dir().join(format!("omafaze-mutate-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let target = root.join("real");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sym = root.join("sym-dir");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(validate_config_dir(&sym, true, true).is_err());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o700);
+
+        validate_config_dir(&target, true, true).unwrap();
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o755);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_umask_0077_child_creates_0755_dirs_and_0644_file() {
+        if let (Some(unmanaged_os), Some(managed_os)) = (
+            std::env::var_os("OMAFAZE_MUTATE_UMASK_UNMANAGED"),
+            std::env::var_os("OMAFAZE_MUTATE_UMASK_MANAGED"),
+        ) {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+            write_atomic_checked(&Path::new(&unmanaged_os).join("a/b/config"), "lock=on\n", false)
+                .unwrap();
+            write_atomic_checked(&Path::new(&managed_os).join("etc/omafaze/config"), "sudo=on\n", true)
+                .unwrap();
+            return;
+        }
+
+        let tmp = std::env::temp_dir();
+        let tmp_before = fs::symlink_metadata(&tmp).unwrap().mode() & 0o7777;
+        let root = tmp.join(format!("omafaze-mutate-umask-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let unmanaged = root.join("unmanaged");
+        let managed = root.join("managed");
+
+        let _fork_guard = crate::public_cli::TEST_SUBPROCESS_LOCK.write().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("public_cli::mutate::tests::write_atomic_umask_0077_child_creates_0755_dirs_and_0644_file")
+            .env("OMAFAZE_MUTATE_UMASK_UNMANAGED", &unmanaged)
+            .env("OMAFAZE_MUTATE_UMASK_MANAGED", &managed)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "umask child failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::symlink_metadata(&tmp).unwrap().mode() & 0o7777, tmp_before);
+
+        for dir in [
+            unmanaged.clone(),
+            unmanaged.join("a"),
+            unmanaged.join("a/b"),
+            managed.clone(),
+            managed.join("etc"),
+            managed.join("etc/omafaze"),
+        ] {
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o755, "{}", dir.display());
+        }
+        for file in [
+            unmanaged.join("a/b/config"),
+            managed.join("etc/omafaze/config"),
+        ] {
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644, "{}", file.display());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

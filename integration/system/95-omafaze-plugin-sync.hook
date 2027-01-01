@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omafaze
+Target = omafaze-bin
+
+[Action]
+Description = Marking Omafaze shell plugin for user synchronization...
+When = PostTransaction
+Depends = coreutils
+Exec = /usr/bin/sh -c 'mkdir -p /var/lib/omafaze && chmod 0755 /var/lib/omafaze && tmp=$(mktemp /var/lib/omafaze/.plugin-sync.stamp.XXXXXX) && chmod 0644 "$tmp" && date -u +%s >"$tmp" && mv -Tf "$tmp" /var/lib/omafaze/plugin-sync.stamp'

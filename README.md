@@ -41,26 +41,26 @@ omarchy plugin remove io.github.palprateek.omafaze
 
 ### Download the signed Arch package (recommended)
 
-Download `v0.1.0-19` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
+Download `v0.1.0-20` from [GitHub Releases](https://github.com/palprateek/omafaze/releases/latest), then verify its SHA-256 digest and detached PGP signature before installing:
 
 ```sh
 pkg_dir=$(mktemp -d)
 gpg_dir="$pkg_dir/gnupg"
 mkdir -m 700 "$gpg_dir"
-base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-19
+base=https://github.com/palprateek/omafaze/releases/download/v0.1.0-20
 
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-19-x86_64.pkg.tar.zst" \
-  "$base/omafaze-0.1.0-19-x86_64.pkg.tar.zst"
-curl -fsSL -o "$pkg_dir/omafaze-0.1.0-19-x86_64.pkg.tar.zst.sig" \
-  "$base/omafaze-0.1.0-19-x86_64.pkg.tar.zst.sig"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-20-x86_64.pkg.tar.zst" \
+  "$base/omafaze-0.1.0-20-x86_64.pkg.tar.zst"
+curl -fsSL -o "$pkg_dir/omafaze-0.1.0-20-x86_64.pkg.tar.zst.sig" \
+  "$base/omafaze-0.1.0-20-x86_64.pkg.tar.zst.sig"
 curl -fsSL -o "$pkg_dir/SHA256SUMS" "$base/SHA256SUMS"
 curl -fsSL -o "$pkg_dir/SIGNING-PUBLIC-KEY.asc" "$base/SIGNING-PUBLIC-KEY.asc"
 
 (cd "$pkg_dir" && sha256sum -c SHA256SUMS)
 gpg --homedir "$gpg_dir" --import "$pkg_dir/SIGNING-PUBLIC-KEY.asc"
 gpg --homedir "$gpg_dir" --verify \
-  "$pkg_dir/omafaze-0.1.0-19-x86_64.pkg.tar.zst.sig" \
-  "$pkg_dir/omafaze-0.1.0-19-x86_64.pkg.tar.zst"
+  "$pkg_dir/omafaze-0.1.0-20-x86_64.pkg.tar.zst.sig" \
+  "$pkg_dir/omafaze-0.1.0-20-x86_64.pkg.tar.zst"
 ```
 
 Confirm that `gpg --verify` prints a good signature from primary key fingerprint
@@ -85,7 +85,7 @@ Confirm that `gpg --verify` prints a good signature from primary key fingerprint
 Install the verified archive, then preview and activate setup **as your desktop user**:
 
 ```sh
-sudo pacman -U "$pkg_dir/omafaze-0.1.0-19-x86_64.pkg.tar.zst"
+sudo pacman -U "$pkg_dir/omafaze-0.1.0-20-x86_64.pkg.tar.zst"
 rm -rf "$pkg_dir"
 
 omafaze setup --dry-run
@@ -95,7 +95,12 @@ omafaze test
 ```
 
 > [!TIP]
-> **Upgrading from an older version?** Install the new package **first** (`sudo pacman -U` or your AUR helper), keeping `/var/lib/omafaze` and `/etc/omafaze` untouched (no re-enrollment needed). Then run `omafaze setup --dry-run && omafaze setup && omafaze update` when upgrading from `<= v0.1.0-18` (so the `greetd` drop-in, password-reset PAM hooks, and tmpfiles permissions apply), or `omafaze update` for routine refreshes, and verify with `omafaze doctor`. If you previously imported the retired key `DDB7F5DFDB2873700EF82E5B7281836A74C6477E` into `pacman-key`, remove it with `sudo pacman-key --delete DDB7F5DFDB2873700EF82E5B7281836A74C6477E` and add/locally sign `A5A7261D7F6B4019391A4C2CA4F9904FE32B8FDF` if verifying with `pacman`.
+> **Upgrading from an older version?** Install the new package (`sudo pacman -U` or your AUR helper) — `/var/lib/omafaze` and `/etc/omafaze` stay untouched so no re-enrollment is needed.
+> - **Automatic plugin sync (`>= v0.1.0-20`):** An ALPM `PostTransaction` hook marks `/var/lib/omafaze/plugin-sync.stamp` cleanly after package updates, and `omafaze-plugin-sync.path` / `omafaze-plugin-login-sync.service` rebuild and validate your Omarchy shell plugin automatically (both in active unlocked sessions and on next login after logged-out upgrades).
+> - **One-time transition from `<= v0.1.0-19`:** First-time upgrades into `v0.1.0-20` are passive — `omafaze-plugin-sync.path` activates automatically on your next graphical login, or you can run `omafaze update` once inside your current session to sync immediately and start the path unit for future upgrades.
+> - **Locked-screen limitation:** Background sync defers without altering live lock-screen files while your session is locked (or lock status cannot be confirmed) and `graphical-session.target` does not re-run on screen unlock. Run `omafaze status` or `omafaze doctor` to see pending sync status (`omafaze update` applies it cleanly).
+> - **PAM schema changes:** Omafaze never silently overwrites `/etc/pam.d/*` during package upgrades. Run `omafaze doctor` to check PAM schema compatibility and `omafaze migrate-pam` (with interactive diff review and approval) whenever a migration is reported.
+> - **Signing key note:** If you previously imported the retired key `DDB7F5DFDB2873700EF82E5B7281836A74C6477E` into `pacman-key`, remove it with `sudo pacman-key --delete DDB7F5DFDB2873700EF82E5B7281836A74C6477E` and add/locally sign `A5A7261D7F6B4019391A4C2CA4F9904FE32B8FDF` if verifying with `pacman`.
 
 The Arch package only places files on disk — `omafaze setup` wires up PAM, systemd sockets, and the Omarchy shell plugin. During `omafaze enroll`, follow the capture bar (`[███████████░░░░░░░░░]  55%  Slowly turn your head in a circle`) and run `omafaze list` to view stored appearances. Afterward, open **Omafaze** from your app launcher or run `omafaze settings` to configure places, preferences, and appearances.
 

@@ -8,8 +8,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    CliResult, Layout, PLUGIN_ID, Registry, fallback_to_stock, plugin_live, quietly, sync_at,
-    wait_live,
+    CliResult, Layout, PLUGIN_ID, Registry, fallback_to_stock, plugin_live, plugin_sync_status,
+    quietly, sync_at, wait_live,
+};
+use crate::public_cli::lifecycle::pam::{
+    PamAudit, PamEnv, face_auth, inspect_pam, password_follows_face, password_follows_login,
 };
 use crate::public_cli::{
     CONFIG, appearances, autologin, captured, config_get, engine, greetd_in_use, greetd_set_up,
@@ -22,6 +25,8 @@ struct Report {
     quiet: bool,
     failed: u32,
     warnings: u32,
+    #[cfg(test)]
+    messages: Vec<String>,
 }
 
 impl Report {
@@ -33,18 +38,24 @@ impl Report {
         }
     }
 
-    fn ok(&self, message: &str) {
+    fn ok(&mut self, message: &str) {
+        #[cfg(test)]
+        self.messages.push(format!("ok: {message}"));
         if !self.quiet {
             println!("  \x1b[32mok\x1b[0m    {message}");
         }
     }
 
     fn warn(&mut self, message: &str) {
+        #[cfg(test)]
+        self.messages.push(format!("warn: {message}"));
         println!("  \x1b[33mwarn\x1b[0m  {message}");
         self.warnings += 1;
     }
 
     fn bad(&mut self, message: &str) {
+        #[cfg(test)]
+        self.messages.push(format!("bad: {message}"));
         println!("  \x1b[31mFAIL\x1b[0m  {message}");
         self.failed += 1;
     }
@@ -321,68 +332,6 @@ fn camera_health(
     }
 }
 
-fn face_auth(line: &str) -> bool {
-    let mut words = line
-        .split_ascii_whitespace()
-        .take_while(|word| !word.starts_with('#'));
-    words.next() == Some("auth")
-        && words.next() == Some("sufficient")
-        && words.any(|word| word.ends_with("/omafaze-pam") || word.ends_with("/pam_omafaze.so"))
-}
-
-fn password_follows_face(stack: &str) -> bool {
-    let lines: Vec<_> = stack.lines().collect();
-    let faces: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| face_auth(line))
-        .collect();
-    let [(index, _)] = faces.as_slice() else {
-        return false;
-    };
-    let index = *index;
-    fn auth(line: &str) -> [&str; 3] {
-        let mut words = line.split_ascii_whitespace();
-        std::array::from_fn(|_| words.next().unwrap_or_default())
-    }
-    // Either layout is supported by setup. An anchor above face is not a
-    // password fallback; a duplicate or commented helper is not acceptable.
-    let mut include = Vec::new();
-    let mut unix = Vec::new();
-    for (line_number, line) in lines.into_iter().enumerate() {
-        match auth(line) {
-            ["auth", "include" | "substack", "system-auth"] => include.push(line_number),
-            ["auth", "required", "pam_unix.so"] => unix.push(line_number),
-            _ => {}
-        }
-    }
-    matches!(include.as_slice(), [password] if *password > index)
-        || matches!(unix.as_slice(), [password] if *password > index)
-}
-
-/// greetd's stack reaches the password through `auth include greetd`, not
-/// through a direct `pam_unix.so` line, so the SDDM helper's anchors do not
-/// apply.
-fn password_follows_login(stack: &str) -> bool {
-    let lines: Vec<_> = stack.lines().collect();
-    let Some(index) = lines.iter().position(|line| face_auth(line)) else {
-        return true;
-    };
-    lines.iter().skip(index + 1).any(|line| {
-        let mut words = line
-            .split_ascii_whitespace()
-            .take_while(|word| !word.starts_with('#'));
-        matches!(
-            (words.next(), words.next(), words.next()),
-            (
-                Some("auth"),
-                Some("include" | "substack"),
-                Some("greetd" | "system-auth")
-            ) | (Some("auth"), Some("required"), Some("pam_unix.so"))
-        )
-    })
-}
-
 fn pam_health(report: &mut Report, config: &str) {
     let sudo = fs::read_to_string("/etc/pam.d/sudo").unwrap_or_default();
     let polkit = fs::read_to_string("/etc/pam.d/polkit-1").unwrap_or_default();
@@ -436,6 +385,50 @@ fn pam_health(report: &mut Report, config: &str) {
             "password fallback intact (greetd login)",
             "password fallback missing from greetd's PAM stack",
         );
+    }
+    let env = PamEnv::live();
+    let audit = inspect_pam(&env);
+    pam_health_from_audit(report, &env, &audit);
+}
+
+fn pam_health_from_audit(report: &mut Report, env: &PamEnv, audit: &PamAudit) {
+    if let Some(err) = &audit.state_error {
+        let hint = if audit.state_permission_denied {
+            "sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/omafaze.conf (or run: omafaze migrate-pam)"
+        } else {
+            "check permissions/integrity of /var/lib/omafaze/rust-install/state.json or run: omafaze setup"
+        };
+        let label = if audit.state_permission_denied {
+            "permission denied reading setup state"
+        } else {
+            "cannot read setup state"
+        };
+        report.bad(&format!(
+            "{label} ({err}); PAM state inspection incomplete (checked {} fallback) — run: {hint}",
+            env.pam_dir.display()
+        ));
+    }
+    if audit.conflict {
+        for mismatch in audit.mismatch_descriptions() {
+            report.bad(&format!("PAM {mismatch}"));
+        }
+    } else if audit.migration_required {
+        for mismatch in audit.mismatch_descriptions() {
+            report.bad(&format!("PAM schema mismatch: {mismatch}"));
+        }
+        report.warn("run `omafaze migrate-pam` to review and apply PAM migration");
+    } else if audit.active {
+        if audit.state_readable {
+            report.ok(&format!(
+                "PAM schema v{} matches package",
+                audit.effective_schema.unwrap_or(audit.required_schema)
+            ));
+        } else {
+            report.warn(&format!(
+                "PAM files appear to match schema v{} (fallback inspection only; setup state unreadable)",
+                audit.effective_schema.unwrap_or(audit.required_schema)
+            ));
+        }
     }
 }
 
@@ -517,11 +510,27 @@ fn desktop_health(report: &mut Report, layout: &Layout, after_update: bool) {
         }
     }
 
+    let sync = plugin_sync_status(layout);
+    if sync.pending
+        && !after_update
+        && let Some(reason) = &sync.deferred_reason
+    {
+        let installed = sync.installed_version.as_deref().unwrap_or("unknown");
+        let pkg = sync.package_version.as_deref().unwrap_or("unknown");
+        report.warn(&format!(
+            "shell plugin update pending ({installed} -> {pkg}, deferred: {reason}) — run: omafaze update"
+        ));
+    }
+
     let metadata = layout.installed.join("upstream.json");
     if metadata.is_file() {
         match drift(&metadata) {
             Ok(names) if names.is_empty() => {
-                report.ok("built from the current Omarchy lock screen and polkit dialog");
+                if sync.bar_stale && !after_update {
+                    report.warn("optional bar widget differs from package — run: omafaze update");
+                } else {
+                    report.ok("built from the current Omarchy lock screen and polkit dialog");
+                }
             }
             Ok(names) if after_update => {
                 println!(
@@ -556,7 +565,7 @@ struct BuildMetadata {
     own: std::collections::BTreeMap<String, String>,
 }
 
-fn drift(path: &Path) -> io::Result<Vec<String>> {
+pub(super) fn drift(path: &Path) -> io::Result<Vec<String>> {
     let metadata: BuildMetadata = serde_json::from_slice(&fs::read(path)?)?;
     let mut names = Vec::new();
     for (base, files) in [
@@ -581,6 +590,50 @@ fn drift(path: &Path) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::public_cli::lifecycle::pam::{Lane, password_note_fragment, populated_with};
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn diag_pam_env(dir: &TempDir) -> PamEnv {
+        let prefix = dir.path().join("usr");
+        let templates = prefix.join("share/omafaze/pam");
+        let pam_dir = dir.path().join("etc/pam.d");
+        let vendor_polkit = dir.path().join("usr/lib/pam.d/polkit-1");
+        let state_dir = dir.path().join("var/lib/omafaze/rust-install");
+        let config = dir.path().join("etc/omafaze/config");
+        fs::create_dir_all(&templates).unwrap();
+        fs::create_dir_all(&pam_dir).unwrap();
+        fs::create_dir_all(vendor_polkit.parent().unwrap()).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            templates.join("sudo.auth"),
+            "auth sufficient pam_exec.so quiet /usr/lib/omafaze/omafaze-pam\n",
+        )
+        .unwrap();
+        fs::write(
+            templates.join("polkit-1.auth"),
+            "auth sufficient pam_exec.so quiet /usr/lib/omafaze/omafaze-pam\n",
+        )
+        .unwrap();
+        fs::write(
+            templates.join("omafaze-lock"),
+            "#%PAM-1.0\nauth sufficient pam_exec.so quiet /usr/lib/omafaze/omafaze-pam\nauth required pam_deny.so\naccount include system-local-login\n",
+        )
+        .unwrap();
+        fs::write(&vendor_polkit, "auth include system-auth\n").unwrap();
+        fs::write(&config, "lock=on\nlogin=off\nsudo=on\npolkit=on\n").unwrap();
+        PamEnv {
+            prefix,
+            pam_dir,
+            vendor_polkit,
+            config,
+            record: state_dir.join("state.json"),
+            templates,
+            greetd_in_use: false,
+            sddm_in_use: false,
+        }
+    }
 
     #[test]
     fn requires_an_actual_password_line_after_the_face_module() {
@@ -592,5 +645,112 @@ mod tests {
             "{face}{password}{password}"
         )));
         assert!(!password_follows_face(&format!("# {face}{password}")));
+    }
+
+    #[test]
+    fn missing_state_file_produces_no_false_permission_warning_in_doctor() {
+        let dir = TempDir::new().unwrap();
+        let env = diag_pam_env(&dir);
+        let audit = inspect_pam(&env);
+        let mut report = Report {
+            quiet: true,
+            ..Report::default()
+        };
+        pam_health_from_audit(&mut report, &env, &audit);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.warnings, 0);
+    }
+
+    #[test]
+    fn permission_denied_reading_state_is_surfaced_by_doctor() {
+        let dir = TempDir::new().unwrap();
+        let env = diag_pam_env(&dir);
+        let note = password_note_fragment(&env.prefix);
+        fs::write(
+            env.lane_path(Lane::Sudo),
+            populated_with(
+                Lane::Sudo,
+                "auth include system-auth\n",
+                &env.template("sudo.auth").unwrap(),
+                &note,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            env.lane_path(Lane::Polkit),
+            populated_with(
+                Lane::Polkit,
+                "auth include system-auth\n",
+                &env.template("polkit-1.auth").unwrap(),
+                &note,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            env.lock_path(),
+            format!("# Managed by Omafaze v1\n{}", env.template("omafaze-lock").unwrap()),
+        )
+        .unwrap();
+
+        if !rustix::process::geteuid().is_root() {
+            fs::write(
+                &env.record,
+                r#"{"active":true,"config_owned":true,"polkit_created":false,"pam_schema":2}"#,
+            )
+            .unwrap();
+            let parent = env.record.parent().unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let audit = inspect_pam(&env);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+
+            let mut report = Report {
+                quiet: true,
+                ..Report::default()
+            };
+            pam_health_from_audit(&mut report, &env, &audit);
+            assert!(report.failed >= 1, "expected doctor to fail on EACCES");
+            assert!(
+                report.warnings >= 1,
+                "expected fallback schema note instead of healthy ok"
+            );
+            assert!(
+                report
+                    .messages
+                    .iter()
+                    .any(|m| m.starts_with("bad: permission denied")
+                        && m.contains("incomplete")
+                        && m.contains("systemd-tmpfiles --create /usr/lib/tmpfiles.d/omafaze.conf")),
+                "{:?}",
+                report.messages
+            );
+            assert!(
+                !report.messages.iter().any(|m| m.contains("matches package")),
+                "{:?}",
+                report.messages
+            );
+        }
+
+        // Also cover explicit synthetic audit deterministically under any UID.
+        let mut synthetic = inspect_pam(&env);
+        synthetic.active = true;
+        synthetic.state_readable = false;
+        synthetic.state_permission_denied = true;
+        synthetic.state_error = Some(format!("{}: Permission denied", env.record.display()));
+        let mut report = Report {
+            quiet: true,
+            ..Report::default()
+        };
+        pam_health_from_audit(&mut report, &env, &synthetic);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.warnings, 1);
+        assert!(report
+            .messages
+            .iter()
+            .any(|m| m.starts_with("bad: permission denied")
+                && m.contains("incomplete")
+                && m.contains("systemd-tmpfiles --create /usr/lib/tmpfiles.d/omafaze.conf")));
+        assert!(!report.messages.iter().any(|m| m.contains("matches package")));
     }
 }

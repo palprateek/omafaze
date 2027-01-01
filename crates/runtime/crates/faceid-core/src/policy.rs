@@ -405,23 +405,160 @@ pub fn password_reminder_path(uid: u32) -> PathBuf {
         .join(uid.to_string())
 }
 
-pub fn note_password_at(dir: &Path, uid: u32, now_s: u64) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dir)?;
-    // omafaze@.service runs with UMask=0077; keep the directory traversable so
-    // unprivileged status tools (`omafaze status`, Settings) can read the 0644 files.
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
-    let path = dir.join(uid.to_string());
-    let tmp = dir.join(format!("{uid}.tmp"));
-    std::fs::write(&tmp, format!("{now_s}\n"))?;
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-    std::fs::rename(tmp, path)?;
+fn validate_existing_traversable_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let euid = unsafe { libc::geteuid() };
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o1022 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{}: untrusted directory metadata", path.display()),
+        )
+        .into());
+    }
+    if meta.mode() & 0o777 != 0o755 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
     Ok(())
 }
 
+fn ensure_traversable_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => validate_existing_traversable_dir(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new().mode(0o755).create(path) {
+                Ok(()) => {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_existing_traversable_dir(path)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn create_missing_traversable_dirs(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                cur = match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => break,
+                };
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o755).create(&dir) {
+            Ok(()) => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                validate_existing_traversable_dir(&dir)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+pub fn note_password_at(dir: &Path, uid: u32, now_s: u64) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Only repair an existing parent directory when it is explicitly the
+    // configured Omafaze/FaceID state directory (never `/tmp` or an arbitrary
+    // caller-supplied parent).
+    if dir.parent() == Some(Path::new(crate::STATE_DIR)) {
+        ensure_traversable_dir(Path::new(crate::STATE_DIR))?;
+    }
+    create_missing_traversable_dirs(dir)?;
+    // omafaze@.service runs with UMask=0077; keep the directory traversable so
+    // unprivileged status tools (`omafaze status`, Settings) can read the 0644 files.
+    ensure_traversable_dir(dir)?;
+
+    let path = dir.join(uid.to_string());
+    let body = format!("{now_s}\n");
+    let euid = unsafe { libc::geteuid() };
+    let egid = if euid == 0 {
+        0
+    } else {
+        unsafe { libc::getegid() }
+    };
+
+    #[cfg(feature = "omafaze-compat")]
+    {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(body.as_bytes())?;
+        if unsafe { libc::fchown(tmp.as_file().as_raw_fd(), euid, egid) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+    }
+
+    #[cfg(not(feature = "omafaze-compat"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct UnlinkOnDrop(Option<PathBuf>);
+        impl Drop for UnlinkOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let (mut tmp, tmp_path) = loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".{uid}.{}.{n}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => break (file, candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let mut cleanup = UnlinkOnDrop(Some(tmp_path.clone()));
+        tmp.write_all(body.as_bytes())?;
+        if unsafe { libc::fchown(tmp.as_raw_fd(), euid, egid) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        tmp.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        tmp.sync_all()?;
+        std::fs::rename(&tmp_path, &path)?;
+        cleanup.0 = None;
+    }
+
+    Ok(())
+}
+
+fn note_password_in_state_dir(state_dir: &Path, uid: u32, now_s: u64) -> Result<()> {
+    create_missing_traversable_dirs(state_dir)?;
+    ensure_traversable_dir(state_dir)?;
+    note_password_at(&state_dir.join("password"), uid, now_s)
+}
+
 pub fn note_password(uid: u32) -> Result<()> {
-    let dir = PathBuf::from(crate::STATE_DIR).join("password");
-    note_password_at(&dir, uid, now())
+    note_password_in_state_dir(Path::new(crate::STATE_DIR), uid, now())
 }
 
 /// Returns `true` when `password_every > 0` days have elapsed since the last
@@ -1149,6 +1286,264 @@ mod tests {
         assert!(password_due_at(&dir, 1000, 7, t_due));
         note_password_at(&dir, 1000, t_due).unwrap();
         assert!(!password_due_at(&dir, 1000, 7, t_due));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_password_at_does_not_alter_tmp_or_unrelated_parent_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir();
+        let before_mode = std::fs::symlink_metadata(&tmp)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        let custom_dir = tmp.join(format!("faceid-pw-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&custom_dir);
+
+        note_password_at(&custom_dir, 1000, 1_700_000_000).unwrap();
+
+        let after_mode = std::fs::symlink_metadata(&tmp)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(after_mode, before_mode, "/tmp permissions must not change");
+        let dir_mode = std::fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755);
+        let file_mode = std::fs::metadata(custom_dir.join("1000"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o644);
+        let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn note_password_in_state_dir_repairs_restrictive_root_and_rejects_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("faceid-pw-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_dir = root.join("var/lib/omafaze");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        note_password_in_state_dir(&state_dir, 1000, 1_700_000_123).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(state_dir.join("password"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(state_dir.join("password/1000"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let untrusted = root.join("untrusted");
+        std::fs::create_dir_all(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(note_password_in_state_dir(&untrusted, 1000, 1_700_000_123).is_err());
+        assert_eq!(
+            std::fs::metadata(&untrusted).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_password_at_writes_0644_atomically_and_propagates_errors() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("faceid-pw-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("password");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        note_password_at(&dir, 1000, 1_700_000_555).unwrap();
+        let target = dir.join("1000");
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "1700000555\n");
+
+        // Replacing a restrictive pre-existing reminder file restores 0644.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        note_password_at(&dir, 1000, 1_700_000_556).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "1700000556\n");
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "leftover temp files found in dir");
+
+        // Persistence failure (rename over non-empty directory fails with EISDIR/ENOTEMPTY).
+        let blocked = dir.join("2000");
+        std::fs::create_dir_all(blocked.join("keep")).unwrap();
+        assert!(note_password_at(&dir, 2000, 1_700_000_666).is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(!left.iter().any(|n| n.contains(".tmp")));
+
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_parent = root.join("ro-parent");
+            std::fs::create_dir_all(&ro_parent).unwrap();
+            std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(note_password_at(&ro_parent.join("password"), 3000, 1_700_000_777).is_err());
+            let _ = std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755));
+        }
+
+        // Untrusted group/world-writable target directory is rejected cleanly.
+        let untrusted = root.join("untrusted-dir");
+        std::fs::create_dir_all(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(note_password_at(&untrusted, 3000, 1_700_000_777).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn umask_0077_child_creates_0755_dirs_and_0644_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if let (Some(state_os), Some(custom_os)) = (
+            std::env::var_os("FACEID_UMASK_STATE_DIR"),
+            std::env::var_os("FACEID_UMASK_CUSTOM_DIR"),
+        ) {
+            unsafe {
+                libc::umask(0o077);
+            }
+            note_password_in_state_dir(&PathBuf::from(state_os), 1000, 1_700_000_999).unwrap();
+            note_password_at(&PathBuf::from(custom_os), 1001, 1_700_001_000).unwrap();
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("faceid-pw-umask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state_dir = root.join("nested/var/lib/omafaze");
+        let custom_dir = root.join("custom/a/b");
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("policy::tests::umask_0077_child_creates_0755_dirs_and_0644_file")
+            .env("FACEID_UMASK_STATE_DIR", &state_dir)
+            .env("FACEID_UMASK_CUSTOM_DIR", &custom_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "umask child failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        for segment in [
+            root.join("nested"),
+            root.join("nested/var"),
+            root.join("nested/var/lib"),
+            state_dir.clone(),
+            state_dir.join("password"),
+            root.join("custom"),
+            root.join("custom/a"),
+            custom_dir.clone(),
+        ] {
+            let mode = std::fs::metadata(&segment).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "{} mode was {mode:o}", segment.display());
+        }
+        for file in [state_dir.join("password/1000"), custom_dir.join("1001")] {
+            let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o644, "{} mode was {file_mode:o}", file.display());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_password_rejects_symlinks_without_modifying_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("faceid-pw-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let real_dir = root.join("real-target");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlink directly passed to note_password_at.
+        let sym_dir = root.join("sym-password");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        assert!(note_password_at(&sym_dir, 1000, 1_700_000_100).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!real_dir.join("1000").exists());
+
+        // Dangling symlink must fail without creating the target.
+        let dangling_target = root.join("missing-target");
+        let sym_dangling = root.join("sym-dangling");
+        std::os::unix::fs::symlink(&dangling_target, &sym_dangling).unwrap();
+        assert!(note_password_at(&sym_dangling, 1000, 1_700_000_100).is_err());
+        assert!(!dangling_target.exists());
+
+        // Symlink passed as state_dir to note_password_in_state_dir.
+        let sym_state = root.join("sym-state");
+        std::os::unix::fs::symlink(&real_dir, &sym_state).unwrap();
+        assert!(note_password_in_state_dir(&sym_state, 1000, 1_700_000_100).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(!real_dir.join("password").exists());
+
+        // Simulating AlreadyExists race path via validate_existing_traversable_dir:
+        // rejects symlink/untrusted without chmod, repairs trusted 0700 to 0755.
+        assert!(validate_existing_traversable_dir(&sym_dir).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        validate_existing_traversable_dir(&real_dir).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

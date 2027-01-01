@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.palprateek.omafaze.bar",
   "name": "Omafaze Bar Button",
-  "version": "0.1.0-19",
+  "version": "0.1.0-20",
   "author": "Prateek, based on omaFace by L0adn9",
   "description": "Optional top-bar shortcut to open Omafaze settings.",
   "kinds": [

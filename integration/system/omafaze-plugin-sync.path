@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch for Omafaze package updates
+
+[Path]
+PathChanged=/var/lib/omafaze/plugin-sync.stamp
+MakeDirectory=no
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=paths.target

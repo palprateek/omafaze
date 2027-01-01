@@ -13,13 +13,37 @@ lib=$usr/lib/omafaze
 share=$usr/share/omafaze
 units=$usr/lib/systemd/system
 
-[[ -z $(find "$root" ! -type f ! -type d -print -quit) ]] || die 'unexpected special file or symlink'
-[[ -z $(find "$root" -mindepth 1 \( -perm /6000 -o -perm /0022 \) -print -quit) ]] ||
+while IFS= read -r entry; do
+    case "$entry" in
+        usr/lib/systemd/user/paths.target.wants/omafaze-plugin-sync.path)
+            [[ $(readlink "$root/$entry") == ../omafaze-plugin-sync.path ]] ||
+                die "unexpected symlink target: $entry"
+            ;;
+        usr/lib/systemd/user/graphical-session.target.wants/omafaze-plugin-login-sync.service)
+            [[ $(readlink "$root/$entry") == ../omafaze-plugin-login-sync.service ]] ||
+                die "unexpected symlink target: $entry"
+            ;;
+        *) die "unexpected special file or symlink: $entry" ;;
+    esac
+done < <(find "$root" ! -type f ! -type d -printf '%P\n')
+[[ -z $(find "$root" -mindepth 1 ! -type l \( -perm /6000 -o -perm /0022 \) -print -quit) ]] ||
     die 'set-ID or group/world-writable entry'
 [[ -z $(find "$root" -mindepth 1 -maxdepth 1 ! -name usr -print -quit) ]] ||
     die 'package must contain no active /etc or runtime state'
-[[ ! -e $usr/share/libalpm && ! -e $units/sockets.target.wants ]] ||
-    die 'package must contain no transaction hook or enabled unit'
+[[ ! -e $units/sockets.target.wants ]] ||
+    die 'package must contain no enabled system unit'
+while IFS= read -r hook; do
+    [[ $hook == hooks/95-omafaze-plugin-sync.hook ]] ||
+        die "unexpected ALPM file: $hook"
+done < <(find "$usr/share/libalpm" -type f -printf '%P\n' 2>/dev/null)
+hook_file=$usr/share/libalpm/hooks/95-omafaze-plugin-sync.hook
+[[ -f $hook_file ]] || die 'missing ALPM plugin-sync hook'
+grep -Fxq 'Type = Package' "$hook_file"
+grep -Fxq 'Target = omafaze' "$hook_file"
+grep -Fxq 'Target = omafaze-bin' "$hook_file"
+grep -Fxq 'When = PostTransaction' "$hook_file"
+! grep -Eq '^[[:space:]]*Type[[:space:]]*=[[:space:]]*Path' "$hook_file" ||
+    die 'ALPM hook must not trigger on Path'
 while IFS= read -r entry; do
     case "$entry" in
         usr/bin/omafaze|usr/lib/omafaze/omafaze-engine|usr/lib/omafaze/omafaze-pam|usr/share/omafaze/greetd/greeter|usr/share/omafaze/hooks/post-update) ;;
@@ -76,7 +100,10 @@ systemd-analyze verify --root="$root" --man=no --generators=no --recursive-error
     omafaze.socket omafaze@.service omafaze-scan.socket omafaze-scan@.service
 systemd-analyze verify --man=no --generators=no --recursive-errors=no \
     "$usr/lib/systemd/user/omafaze-update-check.service" \
-    "$usr/lib/systemd/user/omafaze-update-check.timer"
+    "$usr/lib/systemd/user/omafaze-update-check.timer" \
+    "$usr/lib/systemd/user/omafaze-plugin-sync.path" \
+    "$usr/lib/systemd/user/omafaze-plugin-sync.service" \
+    "$usr/lib/systemd/user/omafaze-plugin-login-sync.service"
 systemd-sysusers --root="$root" --dry-run omafaze.conf
 systemd-tmpfiles --root="$root" --dry-run --create omafaze.conf
 grep -Fxq 'SocketMode=0600' "$units/omafaze-scan.socket"
@@ -90,4 +117,10 @@ grep -Fxq 'ReadWritePaths=/run/omafaze /var/lib/omafaze' "$units/omafaze@.servic
 grep -Fxq 'ExecStart=/usr/bin/omafaze update --check --notify' \
     "$usr/lib/systemd/user/omafaze-update-check.service"
 grep -Fxq 'OnUnitActiveSec=1d' "$usr/lib/systemd/user/omafaze-update-check.timer"
+grep -Fxq 'PathChanged=/var/lib/omafaze/plugin-sync.stamp' \
+    "$usr/lib/systemd/user/omafaze-plugin-sync.path"
+grep -Fxq 'ExecStart=/usr/bin/omafaze sync --auto' \
+    "$usr/lib/systemd/user/omafaze-plugin-sync.service"
+grep -Fxq 'ExecStart=/usr/bin/omafaze sync --auto --login' \
+    "$usr/lib/systemd/user/omafaze-plugin-login-sync.service"
 echo 'Static stage verification passed'

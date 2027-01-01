@@ -1,10 +1,12 @@
 //! Native setup and teardown. The interactive phase owns only the user's
 //! desktop; a fixed-path elevated phase owns the system changes.
 
+pub(super) mod pam;
 pub(super) mod root;
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -22,12 +24,18 @@ pub(super) fn run(command: &str, args: &[OsString]) -> ExitCode {
     };
     let is_root = rustix::process::geteuid().is_root();
     let result = match command {
-        "_setup-root" | "_teardown" if !is_root => Err("internal command".into()),
+        "_setup-root" | "_teardown" | "_migrate-pam-root" if !is_root => {
+            Err("internal command".into())
+        }
         "_setup-root" => match args {
             [login, webcam] if yes_or_no(login) && yes_or_no(webcam) => {
                 root::setup(login == "yes", webcam == "yes").map(|()| 0)
             }
             _ => Err("usage: omafaze _setup-root <login> <webcam>".into()),
+        },
+        "_migrate-pam-root" => match args {
+            [flag] if flag == "--approved" => root::migrate_pam_approved().map(|()| 0),
+            _ => Err("usage: omafaze _migrate-pam-root --approved".into()),
         },
         "_teardown" => match keep {
             Some(keep) => root::teardown(keep).map(|()| 0),
@@ -47,6 +55,14 @@ pub(super) fn run(command: &str, args: &[OsString]) -> ExitCode {
             [] => setup(false),
             [flag] if flag == "--dry-run" => setup(true),
             _ => Err("usage: omafaze setup [--dry-run]".into()),
+        },
+        "migrate-pam" if is_root => {
+            Err("run migrate-pam as your user; it shows diffs and asks for approval".into())
+        }
+        "migrate-pam" => match args {
+            [] => migrate_pam(false),
+            [flag] if flag == "--dry-run" => migrate_pam(true),
+            _ => Err("usage: omafaze migrate-pam [--dry-run]".into()),
         },
         "uninstall" if is_root => Err("run uninstall as your user; it asks for root itself".into()),
         "uninstall" => match keep {
@@ -214,6 +230,141 @@ fn setup(dry_run: bool) -> Result<u8, String> {
     Ok(0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoDiffDecision {
+    UpToDate,
+    DryRunStateRepair,
+    NonInteractiveError,
+    PromptStateRepair,
+}
+
+fn decide_no_diff(state_readable: bool, dry_run: bool, interactive: bool) -> NoDiffDecision {
+    if state_readable {
+        NoDiffDecision::UpToDate
+    } else if dry_run {
+        NoDiffDecision::DryRunStateRepair
+    } else if interactive {
+        NoDiffDecision::PromptStateRepair
+    } else {
+        NoDiffDecision::NonInteractiveError
+    }
+}
+
+fn migrate_pam(dry_run: bool) -> Result<u8, String> {
+    let preview = root::preview_migrate_pam()?;
+    if preview.conflict {
+        for line in &preview.mismatches {
+            eprintln!("omafaze: {line}");
+        }
+        return Err("conflicting or unmanaged PAM configuration; nothing was changed".into());
+    }
+    if preview.diffs.is_empty() {
+        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+        match decide_no_diff(preview.state_readable, dry_run, interactive) {
+            NoDiffDecision::UpToDate => {
+                println!(
+                    "PAM integration already matches schema v{} (no changes needed).",
+                    pam::CURRENT_PAM_SCHEMA
+                );
+                return Ok(0);
+            }
+            NoDiffDecision::DryRunStateRepair => {
+                let detail = preview
+                    .state_error
+                    .as_deref()
+                    .unwrap_or("unknown I/O error");
+                println!(
+                    "PAM files match schema v{} (no PAM changes needed), but setup state could not be read: {detail}",
+                    pam::CURRENT_PAM_SCHEMA
+                );
+                println!("Dry run: no changes to PAM files or state metadata.");
+                return Ok(0);
+            }
+            NoDiffDecision::NonInteractiveError => {
+                let detail = preview
+                    .state_error
+                    .as_deref()
+                    .unwrap_or("unknown I/O error");
+                eprintln!(
+                    "omafaze: PAM files match schema v{}, but setup state could not be read: {detail}",
+                    pam::CURRENT_PAM_SCHEMA
+                );
+                return Err(
+                    "state permissions require repair; run `omafaze migrate-pam` in a terminal or `sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/omafaze.conf`"
+                        .into(),
+                );
+            }
+            NoDiffDecision::PromptStateRepair => {
+                let detail = preview
+                    .state_error
+                    .as_deref()
+                    .unwrap_or("unknown I/O error");
+                println!(
+                    "PAM files match schema v{} (no PAM changes needed), but setup state could not be read: {detail}",
+                    pam::CURRENT_PAM_SCHEMA
+                );
+                print!("Repair Omafaze state permissions without changing PAM? [y/N]: ");
+                io::stdout().flush().map_err(|e| e.to_string())?;
+                let mut answer = String::new();
+                io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(|e| e.to_string())?;
+                let approved = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                if !approved {
+                    println!("State permission repair cancelled; nothing changed.");
+                    return Ok(1);
+                }
+                let mut elevated = mutate::elevated("_migrate-pam-root", &["--approved".into()])?;
+                let status = elevated
+                    .status()
+                    .map_err(|e| format!("cannot request authorization: {e}"))?;
+                return Ok(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1));
+            }
+        }
+    }
+    println!(
+        "PAM schema migration required (installed: {}, required: v{}):",
+        preview
+            .effective_schema
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "none".into()),
+        preview.required_schema
+    );
+    for line in &preview.mismatches {
+        println!("  - {line}");
+    }
+    println!();
+    for diff in &preview.diffs {
+        print!("{diff}");
+    }
+    if dry_run {
+        println!("Dry run: no changes to PAM files.");
+        return Ok(0);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "explicit interactive approval required; run `omafaze migrate-pam` in a terminal"
+                .into(),
+        );
+    }
+    print!("Apply these PAM changes? [y/N]: ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    let approved = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !approved {
+        println!("PAM migration cancelled; nothing changed.");
+        return Ok(1);
+    }
+    let mut elevated = mutate::elevated("_migrate-pam-root", &["--approved".into()])?;
+    let status = elevated
+        .status()
+        .map_err(|e| format!("cannot request authorization: {e}"))?;
+    Ok(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1))
+}
+
 fn uninstall(args: &[OsString]) -> Result<u8, String> {
     // Elevate before the handover: the omafaze polkit agent answers this
     // prompt, and handing the desktop back first would unregister it.
@@ -291,4 +442,26 @@ fn install_hook() -> Result<(), String> {
         .persist_noclobber(target)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_pam_does_not_bypass_unreadable_state_when_pam_diffs_are_empty() {
+        assert_eq!(decide_no_diff(true, false, false), NoDiffDecision::UpToDate);
+        assert_eq!(
+            decide_no_diff(false, true, false),
+            NoDiffDecision::DryRunStateRepair
+        );
+        assert_eq!(
+            decide_no_diff(false, false, false),
+            NoDiffDecision::NonInteractiveError
+        );
+        assert_eq!(
+            decide_no_diff(false, false, true),
+            NoDiffDecision::PromptStateRepair
+        );
+    }
 }

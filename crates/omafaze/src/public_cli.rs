@@ -16,12 +16,16 @@ use std::time::SystemTime;
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub(super) static TEST_SUBPROCESS_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 const CONFIG: &str = "/etc/omafaze/config";
 const PLACES: [&str; 4] = ["lock", "login", "sudo", "polkit"];
 const USAGE: &str = "\
 Usage: omafaze <command>
 
   setup [--dry-run]          set up PAM, lock screen and polkit; preview without applying
+  migrate-pam [--dry-run]    review and apply pending PAM schema updates
   status [--json]            what is set up and where Omafaze is used
   list [--json]              list stored face appearances
   cameras                    list cameras and which one Omafaze uses
@@ -122,8 +126,9 @@ pub fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         "add" | "enroll" | "rename" | "remove" => return Some(mutate::run(&command, args)),
         "doctor" => updates::doctor(&first),
         "update" => updates::update(&args[1..]),
-        "sync" => updates::sync(),
-        "setup" | "_setup-root" | "uninstall" | "_teardown" => {
+        "sync" => updates::sync(&args[1..]),
+        "setup" | "_setup-root" | "migrate-pam" | "_migrate-pam-root" | "uninstall"
+        | "_teardown" => {
             return Some(lifecycle::run(&command, &args[1..]));
         }
         "_greetd-prepare" => {
@@ -616,6 +621,13 @@ struct Status<'a> {
     autologin: bool,
     locked_out: bool,
     camera: String,
+    plugin_sync_pending: bool,
+    plugin_version: Option<String>,
+    package_plugin_version: Option<String>,
+    plugin_sync_deferred_reason: Option<String>,
+    pam_schema: Option<u32>,
+    pam_schema_required: u32,
+    pam_migration_required: bool,
 }
 
 #[derive(Serialize)]
@@ -686,6 +698,10 @@ fn status(json: bool) -> CliResult {
         "none"
     };
     let revision = config_revision(&config);
+    let plugin_sync = updates::Layout::current()
+        .map(|l| updates::plugin_sync_status(&l))
+        .unwrap_or_default();
+    let pam_audit = lifecycle::pam::inspect_pam(&lifecycle::pam::PamEnv::live());
     if json {
         let camera = probe_text
             .split('\t')
@@ -725,6 +741,13 @@ fn status(json: bool) -> CliResult {
             autologin,
             locked_out,
             camera,
+            plugin_sync_pending: plugin_sync.pending,
+            plugin_version: plugin_sync.installed_version,
+            package_plugin_version: plugin_sync.package_version,
+            plugin_sync_deferred_reason: plugin_sync.deferred_reason,
+            pam_schema: pam_audit.effective_schema,
+            pam_schema_required: pam_audit.required_schema,
+            pam_migration_required: pam_audit.migration_required || pam_audit.conflict,
         };
         println!(
             "{}",
@@ -802,6 +825,28 @@ fn status(json: bool) -> CliResult {
         println!("  {:<12} {pw_text}", "password");
         if locked_out {
             println!("  paused after too many failed scans (use your password once to resume)");
+        }
+        if plugin_sync.pending {
+            let inst = plugin_sync.installed_version.as_deref().unwrap_or("unknown");
+            let pkg = plugin_sync.package_version.as_deref().unwrap_or("unknown");
+            let detail = match &plugin_sync.deferred_reason {
+                Some(reason) => format!(
+                    "sync pending ({inst} -> {pkg}, deferred: {reason}; run: omafaze update)"
+                ),
+                None => format!("sync pending ({inst} -> {pkg}; run: omafaze update)"),
+            };
+            println!("  {:<12} {detail}", "plugin");
+        }
+        if pam_audit.conflict || pam_audit.migration_required {
+            println!(
+                "  {:<12} migration needed (installed {}, required v{}; run: omafaze migrate-pam)",
+                "pam",
+                pam_audit
+                    .effective_schema
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "none".into()),
+                pam_audit.required_schema
+            );
         }
     }
     Ok(true)

@@ -88,7 +88,9 @@ install -Dm0644 "$assets/desktop/omafaze.svg" "$usr/share/icons/hicolor/scalable
 install -Dm0644 "$system/omafaze.policy" "$usr/share/polkit-1/actions/local.omafaze.policy"
 install -Dm0644 "$system/omafaze.tmpfiles" "$usr/lib/tmpfiles.d/omafaze.conf"
 install -Dm0644 "$system/omafaze.sysusers" "$usr/lib/sysusers.d/omafaze.conf"
+install -Dm0644 "$system/95-omafaze-plugin-sync.hook" "$usr/share/libalpm/hooks/95-omafaze-plugin-sync.hook"
 install -Dm0644 "$system/omafaze.socket" "$system/omafaze-scan.socket" -t "$usr/lib/systemd/system"
+install -Dm0644 "$system/omafaze-plugin-sync.path" -t "$usr/lib/systemd/user"
 
 render() {
     install -Dm"$1" /dev/null "$3"
@@ -99,6 +101,11 @@ render 0644 "$system/omafaze-scan@.service" "$usr/lib/systemd/system/omafaze-sca
 render 0755 "$system/post-update" "$share/hooks/post-update"
 render 0644 "$system/omafaze-update-check.service" "$usr/lib/systemd/user/omafaze-update-check.service"
 render 0644 "$system/omafaze-update-check.timer" "$usr/lib/systemd/user/omafaze-update-check.timer"
+render 0644 "$system/omafaze-plugin-sync.service" "$usr/lib/systemd/user/omafaze-plugin-sync.service"
+render 0644 "$system/omafaze-plugin-login-sync.service" "$usr/lib/systemd/user/omafaze-plugin-login-sync.service"
+install -d -m0755 "$usr/lib/systemd/user/paths.target.wants" "$usr/lib/systemd/user/graphical-session.target.wants"
+ln -s ../omafaze-plugin-sync.path "$usr/lib/systemd/user/paths.target.wants/omafaze-plugin-sync.path"
+ln -s ../omafaze-plugin-login-sync.service "$usr/lib/systemd/user/graphical-session.target.wants/omafaze-plugin-login-sync.service"
 
 licenses=$usr/share/licenses/omafaze
 install -Dm0644 "$repo/LICENSE" "$repo/NOTICE" -t "$licenses"

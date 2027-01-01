@@ -11,8 +11,15 @@ MSG
 }
 
 post_upgrade() {
-  if grep -qE 'pam_omafaze\.so|omafaze-pam' /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/sddm 2>/dev/null; then
-    echo "==> Omafaze updated. Refresh the desktop plugin as your user: omafaze update"
+  if grep -qE 'pam_omafaze\.so|omafaze-pam' /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/omarchy-login /etc/pam.d/sddm 2>/dev/null; then
+    cat <<'MSG'
+==> Omafaze updated.
+    - Future upgrades sync automatically in the background (via omafaze-plugin-sync.path
+      and login fallback). If upgrading from <= 0.1.0-19 inside an active session, run
+      `omafaze update` once as your user now (or log out and back in) to activate the
+      user path unit and sync immediately.
+    - Run `omafaze doctor` to check PAM schema status (`omafaze migrate-pam` if prompted).
+MSG
   fi
 }
 
@@ -21,6 +28,7 @@ pre_remove() {
 }
 
 post_remove() {
+  rm -f /var/lib/omafaze/plugin-sync.stamp
   cat <<'MSG'
 ==> Omafaze is removed from PAM, systemd sockets, and SDDM; passwords work as before.
     If you removed the package without running `omafaze uninstall` first, restore Omarchy's

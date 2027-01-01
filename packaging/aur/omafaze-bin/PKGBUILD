@@ -2,7 +2,7 @@
 
 pkgname=omafaze-bin
 pkgver=0.1.0
-pkgrel=19
+pkgrel=20
 pkgdesc='Native Rust face unlock for Omarchy, with password fallback (prebuilt binary)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/palprateek/omafaze'
@@ -21,7 +21,7 @@ install=omafaze.install
 _archive="omafaze-${pkgver}-${pkgrel}-${CARCH}.pkg.tar.zst"
 noextract=("$_archive")
 source_x86_64=("$url/releases/download/v${pkgver}-${pkgrel}/omafaze-${pkgver}-${pkgrel}-x86_64.pkg.tar.zst")
-sha256sums_x86_64=('71d77463688181af7fb042aa497d1cc614bdeae38e8624714ceff3170bab5595')
+sha256sums_x86_64=('166dfc2763ef2a8fff1f2a7f36681a5f5d4e2d643270e42ecd908a6b438a5bf8')
 
 package() {
     bsdtar --no-same-owner -xf "${srcdir}/$_archive" -C "$pkgdir" usr

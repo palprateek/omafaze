@@ -1,0 +1,7 @@
+[Unit]
+Description=Synchronize Omafaze shell plugin after package update
+ConditionPathIsDirectory=%E/omarchy/plugins/io.github.palprateek.omafaze
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/bin/omafaze sync --auto
